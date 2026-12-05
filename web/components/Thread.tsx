@@ -4,6 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import Scope, { onPasteImages, useAttachments, useFileDrop } from "@/components/Scope";
+import { ImageStrip } from "@/components/ImageStrip";
 import { KindFilter, SheetState, SourcesPanel, SourcesSheet } from "@/components/Sources";
 import Topbar from "@/components/Topbar";
 import TurnView from "@/components/Turn";
@@ -40,6 +41,7 @@ function Composer({
   held,
   onSend,
   att,
+  usedFiles,
   pill,
 }: {
   busy: boolean;
@@ -47,6 +49,7 @@ function Composer({
   held?: boolean;
   onSend: (question: string) => void;
   att: Attachments;
+  usedFiles: Set<string>;
   pill: React.ReactNode;
 }) {
   const [text, setText] = useState("");
@@ -95,6 +98,14 @@ function Composer({
       <div className="composer__inner">
         {drop.over && <p className="drop-hint">Drop to attach</p>}
         <div className="composer__field">
+          <ImageStrip
+            files={att.files}
+            selected={att.selected}
+            onSelect={att.setSelected}
+            onRemove={att.remove}
+            removable={(file) => !usedFiles.has(file.id)}
+            disabled={closed}
+          />
           <textarea
             ref={box}
             data-composer
@@ -457,6 +468,8 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
   }, [title]);
 
   const fileNames = useMemo(() => new Map(att.files.map((f) => [f.id, f.name])), [att.files]);
+  const fileRefs = useMemo(() => new Map(att.files.map((f) => [f.id, f])), [att.files]);
+  const usedFiles = useMemo(() => new Set(turns.flatMap((t) => t.files)), [turns]);
   const questions = turns.map((t) => t.question).join("\n");
   const asked = useMemo(() => new Set(questions.split("\n").map(sameQuestionKey)), [questions]);
   const current = turns[Math.min(active, turns.length - 1)];
@@ -524,6 +537,7 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
                   last={i === turns.length - 1}
                   busy={busy}
                   fileNames={fileNames}
+                  fileRefs={fileRefs}
                   asked={asked}
                   minHeight={i > 0 && i === turns.length - 1 && readerHeight ? readerHeight - 24 : undefined}
                   register={register}
@@ -542,6 +556,7 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
             held={status === "loading"}
             onSend={(q) => send(q, att.selected)}
             att={att}
+            usedFiles={usedFiles}
             pill={
               narrow && current && sheet === "closed" ? (
                 <button type="button" className="sources-pill" onClick={() => setSheet("half")}>

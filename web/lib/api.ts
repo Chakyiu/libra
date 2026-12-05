@@ -18,7 +18,13 @@ export type Block = {
   extra?: any;
 };
 
-export type FileRef = { id: string; name: string };
+export type FileRef = { id: string; name: string; kind?: string; mime?: string; pending?: boolean };
+
+export const isImageRef = (file: FileRef) => {
+  if (file.mime) return file.mime.startsWith("image/");
+  if (file.kind) return file.kind === "image";
+  return /\.(png|jpe?g|gif|webp|bmp)$/i.test(file.name);
+};
 
 export type Chat = {
   id: string;
@@ -108,7 +114,7 @@ export const isUnauthorized = (e: unknown) => e instanceof ApiError && e.status 
 const TOKEN_KEY = "libra:token";
 
 export function getToken(): string {
-  return typeof localStorage === "undefined" ? "" : localStorage.getItem(TOKEN_KEY) ?? "";
+  return typeof localStorage === "undefined" || typeof localStorage.getItem !== "function" ? "" : localStorage.getItem(TOKEN_KEY) ?? "";
 }
 
 export function setToken(value: string) {
@@ -181,6 +187,18 @@ export const sendLocation = (
     body: JSON.stringify(body),
   });
 
+export const deleteFile = (id: string) => api<void>(`/api/files/${encodeURIComponent(id)}`, { method: "DELETE" });
+
+export async function fetchFileContent(id: string): Promise<Blob> {
+  const res = await fetch(`/api/files/${encodeURIComponent(id)}/content`, withToken());
+  if (!res.ok) {
+    if (res.status === 401) setLocked(true);
+    throw new ApiError(res.status === 401 ? "a valid access token is required" : `${res.status} ${res.statusText}`, res.status);
+  }
+  setLocked(false);
+  return res.blob();
+}
+
 export async function uploadFiles(chatId: string, files: FileList | File[]) {
   const form = new FormData();
   form.append("chatId", chatId);
@@ -188,7 +206,7 @@ export async function uploadFiles(chatId: string, files: FileList | File[]) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 90_000);
   try {
-    return await api<{ files: { id: string; name: string; chunks: number }[] }>("/api/upload", {
+    return await api<{ files: { id: string; name: string; chunks: number; kind?: string; mime?: string }[] }>("/api/upload", {
       method: "POST",
       body: form,
       signal: ctrl.signal,

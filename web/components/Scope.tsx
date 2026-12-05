@@ -5,7 +5,8 @@ import type { ClipboardEvent, DragEvent } from "react";
 import { ChevronDownIcon, ClipIcon } from "@/components/icons";
 import { useAnswerModel, useInstance } from "@/components/instance";
 import { useThreads } from "@/components/threads";
-import { FileRef, ensureChat, uploadFiles } from "@/lib/api";
+import { FileRef, deleteFile, ensureChat, isImageRef, uploadFiles, uuid } from "@/lib/api";
+import { dropImagePreview, moveImagePreview, seedImagePreview } from "@/lib/imagePreviews";
 import { modelLabel } from "@/lib/format";
 import { setPref, usePref } from "@/lib/prefs";
 
@@ -26,6 +27,9 @@ export function useAttachments(chatId: string) {
   const [selected, setSelected] = useState<string[]>([]);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState("");
+  const filesRef = useRef<FileRef[]>([]);
+  const droppedPending = useRef(new Set<string>());
+  filesRef.current = files;
 
   const attach = useCallback(
     async (incoming: File[]) => {
@@ -41,17 +45,79 @@ export function useAttachments(chatId: string) {
           return;
         }
       }
+
+      const staged = picked.map((file, index) => ({
+        file,
+        tempId: `local-${uuid()}-${index}`,
+        preview: isImageFile(file) ? URL.createObjectURL(file) : "",
+      }));
+      const optimistic = staged
+        .filter((item) => item.preview)
+        .map((item) => ({
+          id: item.tempId,
+          name: item.file.name,
+          kind: "image",
+          mime: item.file.type || "image/png",
+          pending: true,
+        }));
+      for (const item of staged) if (item.preview) seedImagePreview(item.tempId, item.preview);
+      if (optimistic.length) {
+        setFiles((fs) => [...fs, ...optimistic]);
+        setSelected((sel) => [...sel, ...optimistic.map((f) => f.id)]);
+      }
+
       setUploading(true);
       setError(note);
       try {
         await ensureChat(chatId);
         const res = await uploadFiles(chatId, picked);
-        if (!res.files.length) throw new Error("the server stored nothing");
-        const added = res.files.map((f) => ({ id: f.id, name: f.name }));
-        setFiles((fs) => [...fs, ...added]);
-        setSelected((sel) => [...sel, ...added.map((f) => f.id)]);
+        if (res.files.length !== picked.length) throw new Error("the server stored nothing");
+        const uploaded = res.files.map((f, index) => {
+          const item = staged[index];
+          if (item?.preview) moveImagePreview(item.tempId, f.id);
+          return {
+            ...f,
+            kind: f.kind || (item && isImageFile(item.file) ? "image" : "text"),
+            mime: f.mime || "",
+          };
+        });
+        const realByTemp = new Map(staged.map((item, index) => [item.tempId, uploaded[index]?.id ?? ""]));
+        const kept: typeof uploaded = [];
+        for (const [index, file] of uploaded.entries()) {
+          const item = staged[index];
+          if (item && droppedPending.current.has(item.tempId)) {
+            droppedPending.current.delete(item.tempId);
+            void deleteFile(file.id).catch(() => {});
+            continue;
+          }
+          kept.push(file);
+        }
+        const keptIds = new Set(kept.map((f) => f.id));
+        const tempIds = new Set(staged.map((item) => item.tempId));
+        setFiles((fs) => [...fs.filter((f) => !tempIds.has(f.id)), ...kept]);
+        setSelected((sel) => {
+          const next: string[] = [];
+          for (const id of sel) {
+            const real = realByTemp.get(id);
+            if (!real) {
+              next.push(id);
+            } else if (keptIds.has(real)) {
+              next.push(real);
+            }
+          }
+          for (const [index, file] of uploaded.entries()) {
+            const item = staged[index];
+            if (!keptIds.has(file.id) || item?.preview) continue;
+            if (!next.includes(file.id)) next.push(file.id);
+          }
+          return next;
+        });
         reload();
       } catch (e: any) {
+        for (const item of staged) if (item.preview) dropImagePreview(item.tempId);
+        const tempIds = new Set(staged.map((item) => item.tempId));
+        setFiles((fs) => fs.filter((f) => !tempIds.has(f.id)));
+        setSelected((sel) => sel.filter((id) => !tempIds.has(id)));
         const message = e?.name === "AbortError" ? "timed out" : e.message;
         setError(`Couldn’t read that file — ${message}`);
       } finally {
@@ -61,7 +127,32 @@ export function useAttachments(chatId: string) {
     [chatId, reload, settings],
   );
 
-  return { files, setFiles, selected, setSelected, uploading, error, setError, attach };
+  const remove = useCallback(
+    async (id: string) => {
+      const file = filesRef.current.find((f) => f.id === id);
+      if (!file) return;
+      if (file.pending) {
+        droppedPending.current.add(id);
+        setFiles((fs) => fs.filter((f) => f.id !== id));
+        setSelected((sel) => sel.filter((x) => x !== id));
+        dropImagePreview(id);
+        return;
+      }
+      try {
+        await deleteFile(id);
+      } catch (e: any) {
+        setError(`Couldn't remove that image — ${e?.message || "the server refused"}`);
+        return;
+      }
+      setFiles((fs) => fs.filter((f) => f.id !== id));
+      setSelected((sel) => sel.filter((x) => x !== id));
+      dropImagePreview(id);
+      reload();
+    },
+    [reload],
+  );
+
+  return { files, setFiles, selected, setSelected, uploading, error, setError, attach, remove };
 }
 
 /** Drop files onto a composer. `over` is true while a file is hovering and the drop is allowed. */
@@ -186,7 +277,7 @@ export default function Scope({ files, selected, onSelect, onAttach, uploading, 
           <i className="chip__led" />
           Web
         </button>
-        {files.map((f) => (
+        {files.filter((f) => !isImageRef(f)).map((f) => (
           <button
             key={f.id}
             type="button"

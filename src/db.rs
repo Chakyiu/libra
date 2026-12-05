@@ -97,6 +97,10 @@ pub struct Chat {
 pub struct FileRef {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub mime: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -586,6 +590,52 @@ impl Db {
         self.sync_chat_files(chat_id).await
     }
 
+    pub async fn image_content(&self, file_id: &str) -> anyhow::Result<Option<(String, Vec<u8>)>> {
+        let row = sqlx::query(
+            "SELECT mime, data FROM documents WHERE id = ? AND kind = 'image' AND data IS NOT NULL",
+        )
+        .bind(file_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| (r.get("mime"), r.get("data"))))
+    }
+
+    pub async fn file_is_referenced(&self, file_id: &str) -> anyhow::Result<bool> {
+        let row = sqlx::query(
+            "SELECT EXISTS(
+               SELECT 1 FROM messages m, json_each(m.files) j
+               WHERE m.role = 'user' AND j.value = ?
+             ) AS referenced",
+        )
+        .bind(file_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get::<i64, _>("referenced") != 0)
+    }
+
+    pub async fn delete_file(&self, file_id: &str) -> anyhow::Result<bool> {
+        let row = sqlx::query("SELECT chat_id FROM documents WHERE id = ?")
+            .bind(file_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let chat_id: String = row.get("chat_id");
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM chunks WHERE document_id = ?")
+            .bind(file_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM documents WHERE id = ?")
+            .bind(file_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.sync_chat_files(&chat_id).await?;
+        Ok(true)
+    }
+
     pub async fn images_for(&self, file_ids: &[String]) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
         if file_ids.is_empty() {
             return Ok(vec![]);
@@ -607,7 +657,7 @@ impl Db {
     }
 
     async fn sync_chat_files(&self, chat_id: &str) -> anyhow::Result<()> {
-        let files: Vec<FileRef> = sqlx::query("SELECT id, name FROM documents WHERE chat_id = ?")
+        let files: Vec<FileRef> = sqlx::query("SELECT id, name, kind, mime FROM documents WHERE chat_id = ? ORDER BY created_at, rowid")
             .bind(chat_id)
             .fetch_all(&self.pool)
             .await?
@@ -615,6 +665,8 @@ impl Db {
             .map(|r| FileRef {
                 id: r.get("id"),
                 name: r.get("name"),
+                kind: r.get("kind"),
+                mime: r.get("mime"),
             })
             .collect();
         sqlx::query("UPDATE chats SET files = ? WHERE id = ?")
@@ -1022,6 +1074,38 @@ mod tests {
             db.get_chat("c1").await.unwrap().unwrap().title,
             "why is the sky blue"
         );
+    }
+
+    #[tokio::test]
+    async fn image_files_expose_content_metadata_and_delete_state() {
+        let db = fresh().await;
+        db.create_chat("c1", "t0").await.unwrap();
+        db.save_image("c1", "img-1", "one.png", "image/png", b"png-one", "t1")
+            .await
+            .unwrap();
+        db.save_image("c1", "img-2", "two.png", "image/png", b"png-two", "t2")
+            .await
+            .unwrap();
+
+        let chat = db.get_chat("c1").await.unwrap().unwrap();
+        assert_eq!(chat.files.len(), 2);
+        assert_eq!(chat.files[0].kind, "image");
+        assert_eq!(chat.files[0].mime, "image/png");
+        assert_eq!(
+            db.image_content("img-1").await.unwrap(),
+            Some(("image/png".to_string(), b"png-one".to_vec()))
+        );
+
+        db.open_turn("c1", "what is in this?", &["img-1".into()], "mock", "t3")
+            .await
+            .unwrap();
+        assert!(db.file_is_referenced("img-1").await.unwrap());
+        assert!(!db.file_is_referenced("img-2").await.unwrap());
+
+        assert!(db.delete_file("img-2").await.unwrap());
+        let chat = db.get_chat("c1").await.unwrap().unwrap();
+        assert_eq!(chat.files.len(), 1);
+        assert_eq!(chat.files[0].id, "img-1");
     }
 
     #[tokio::test]
