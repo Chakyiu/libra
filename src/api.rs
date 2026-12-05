@@ -7,7 +7,7 @@ use crate::search::types::{SearchKind, SearchQuery};
 use crate::state::{App, Event};
 use axum::extract::{Multipart, Path, Query, Request, State};
 use axum::http::StatusCode;
-use axum::http::header::{AUTHORIZATION, HeaderValue};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -44,6 +44,8 @@ pub fn router(app: Arc<App>) -> Router {
                 app.settings.get().max_upload_mb * 1024 * 1024,
             )),
         )
+        .route("/files/{id}/content", get(file_content))
+        .route("/files/{id}", axum::routing::delete(delete_file))
         .route("/search", get(search))
         .route("/suggestions", get(suggestions))
         .route("/discover", get(discover))
@@ -369,13 +371,44 @@ async fn upload(State(app): State<Arc<App>>, mut multipart: Multipart) -> LibraR
 
     let mut out = Vec::new();
     for (file_id, filename, bytes) in files {
+        let mime = crate::uploads::image_mime(&bytes).unwrap_or("");
+        let kind = if mime.is_empty() { "text" } else { "image" };
         let chunks = app
             .uploads
             .ingest(&chat_id, &file_id, &filename, &bytes)
             .await?;
-        out.push(json!({ "id": file_id, "name": filename, "chunks": chunks }));
+        out.push(json!({ "id": file_id, "name": filename, "chunks": chunks, "kind": kind, "mime": mime }));
     }
     Ok(Json(json!({ "files": out })))
+}
+
+async fn file_content(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> LibraResult<Response> {
+    let Some((mime, data)) = app.db.image_content(&id).await? else {
+        return Err(LibraError::NotFound(format!("image {id}")));
+    };
+    let mut response = Response::new(axum::body::Body::from(data));
+    if let Ok(value) = HeaderValue::from_str(&mime) {
+        response.headers_mut().insert(CONTENT_TYPE, value);
+    }
+    Ok(response)
+}
+
+async fn delete_file(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> LibraResult<StatusCode> {
+    if app.db.file_is_referenced(&id).await? {
+        return Err(LibraError::BadRequest(
+            "that image is already part of the thread history".into(),
+        ));
+    }
+    if !app.db.delete_file(&id).await? {
+        return Err(LibraError::NotFound(format!("file {id}")));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ------------------------------------------------------------------ search

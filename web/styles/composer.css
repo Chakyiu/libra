@@ -147,3 +147,103 @@
   .askbox textarea { font-size: calc(16.5 / 15 * 1rem); height: 48px; }
   .askbox__hint { display: none; }
 }
+
+
+.composer__field,
+.askbox__field { flex-wrap: wrap; }
+
+.image-strip {
+  flex: 0 0 100%;
+  padding: 4px 4px 0 0;
+  margin-top: -4px;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  overflow-x: auto;
+  margin-bottom: 8px;
+  scrollbar-width: thin;
+}
+
+.image-tile {
+  width: 56px;
+  height: 56px;
+  flex: 0 0 auto;
+  position: relative;
+}
+
+.image-tile__toggle {
+  width: 56px;
+  height: 56px;
+  display: block;
+  padding: 0;
+  overflow: hidden;
+  background: var(--sunken);
+  border: 1px solid color-mix(in oklch, var(--border) 30%, var(--fg) 45%);
+  border-radius: 3px;
+  color: var(--fg);
+  cursor: pointer;
+  transition: opacity 120ms ease, border-color 120ms ease;
+}
+
+.image-tile[data-selected='false'] .image-tile__toggle {
+  opacity: 0.45;
+  border-color: var(--border);
+}
+
+.image-tile[data-pending='true'] .image-tile__toggle { opacity: 0.65; }
+
+.image-tile__toggle img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.image-preview-loading,
+.image-preview-missing {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--sunken);
+}
+
+.image-preview-missing {
+  border: 1px dashed var(--border);
+  font-family: var(--font-mono, monospace);
+  font-size: calc(10.5 / 15 * 1rem);
+  color: var(--muted);
+  text-align: center;
+}
+
+.image-tile__remove {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  color: var(--fg);
+  cursor: pointer;
+  z-index: 1;
+}
+
+.image-tile__remove::before {
+  content: "";
+  position: absolute;
+  inset: -12px;
+}
+
+.image-tile__remove:hover { background: var(--sunken); }
+.image-strip__limit { flex: 0 0 100%; margin: -4px 0 6px; white-space: nowrap; }
+
+@media (prefers-reduced-motion: reduce) {
+  .image-tile__toggle { transition: none; }
+}

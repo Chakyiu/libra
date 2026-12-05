@@ -2,9 +2,10 @@
 
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Answer from "@/components/Answer";
+import { SentImages } from "@/components/ImageStrip";
 import { MediaStrip, Widget } from "@/components/Widgets";
 import { CopyIcon, DownloadIcon, Mark } from "@/components/icons";
-import type { SearchResult } from "@/lib/api";
+import type { FileRef, SearchResult } from "@/lib/api";
 import { copyText, download } from "@/lib/clipboard";
 import { answerMarkdown } from "@/lib/cite";
 import { modelLabel, plural, sameQuestionKey, seconds, slug, stamp, toDate } from "@/lib/format";
@@ -120,6 +121,7 @@ type TurnProps = {
   last: boolean;
   busy: boolean;
   fileNames: Map<string, string>;
+  fileRefs: Map<string, FileRef>;
   /** questions already asked in this thread (sameQuestionKey), so suggestions don't repeat them */
   asked: Set<string>;
   minHeight?: number;
@@ -131,7 +133,7 @@ type TurnProps = {
   onRetry: (index: number) => void;
 };
 
-function TurnView({ turn, index, last, busy, fileNames, asked, minHeight, register, onCite, onHover, onFollowUp, onStop, onRetry }: TurnProps) {
+function TurnView({ turn, index, last, busy, fileNames, fileRefs, asked, minHeight, register, onCite, onHover, onFollowUp, onStop, onRetry }: TurnProps) {
   const sources = useMemo(() => sourcesOf(turn.blocks), [turn.blocks]);
   const streaming = isStreaming(turn.phase);
   const stats = statsOf(turn);
@@ -151,6 +153,7 @@ function TurnView({ turn, index, last, busy, fileNames, asked, minHeight, regist
   const searched =
     !docs && stats.searchQuery && sameQuestionKey(stats.searchQuery) !== sameQuestionKey(turn.question) ? stats.searchQuery : "";
   const fileList = turn.files.map((id) => fileNames.get(id)).filter(Boolean).join(", ");
+  const attachedFiles = turn.files.map((id) => fileRefs.get(id)).filter((f): f is FileRef => !!f);
   const sent = toDate(turn.askedAt);
   const when = streaming ? "just now" : stamp(sent);
 
@@ -158,7 +161,10 @@ function TurnView({ turn, index, last, busy, fileNames, asked, minHeight, regist
     <section className="turn" data-turn={index} ref={ref} style={minHeight ? { minHeight } : undefined}>
       {turn.question && (
         <div className={`ask${streaming ? " is-sent" : ""}`}>
-          <Question className="ask__q">{turn.question}</Question>
+          <div className="ask__bubble">
+            <SentImages files={attachedFiles} />
+            <Question className="ask__q">{turn.question}</Question>
+          </div>
           {(when || docs) && (
             <div className="ask__meta">
               {when && (

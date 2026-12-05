@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import Scope, { onPasteImages, useAttachments, useFileDrop } from "@/components/Scope";
+import { ImageStrip } from "@/components/ImageStrip";
 import Topbar, { VERSION, useHost } from "@/components/Topbar";
 import { ArrowIcon, Mark } from "@/components/icons";
 import { useInstance } from "@/components/instance";
@@ -93,6 +94,7 @@ export default function Home() {
             >
               {drop.over && <p className="drop-hint">Drop to attach</p>}
               <div className="askbox__field">
+                <ImageStrip files={att.files} selected={att.selected} onSelect={att.setSelected} onRemove={att.remove} />
                 <textarea
                   ref={box}
                   data-ask-input
