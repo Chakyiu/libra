@@ -7,8 +7,10 @@ import { fileLabel, fileMime, fileText } from "@/lib/files";
 
 export default function FileBlock({ name, text }: { name: string; text: string }) {
   const [copied, setCopied] = useState(false);
+  const [view, setView] = useState<"preview" | "code">("preview");
   const body = fileText(text);
   const shown = text.endsWith("\n") ? text.slice(0, -1) : text;
+  const html = /\.html?$/i.test(name);
 
   return (
     <div className="file" role="group" aria-label={`${name} file`}>
@@ -18,6 +20,16 @@ export default function FileBlock({ name, text }: { name: string; text: string }
         </span>
         <span className="file__kind">{fileLabel(name)}</span>
         <span className="file__actions">
+          {html && (
+            <>
+              <button type="button" className="btn btn--quiet" aria-pressed={view === "preview"} onClick={() => setView("preview")}>
+                Preview
+              </button>
+              <button type="button" className="btn btn--quiet" aria-pressed={view === "code"} onClick={() => setView("code")}>
+                Code
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="btn btn--quiet"
@@ -36,9 +48,13 @@ export default function FileBlock({ name, text }: { name: string; text: string }
           </button>
         </span>
       </div>
-      <pre className="file__body" spellCheck={false}>
-        <code>{shown}</code>
-      </pre>
+      {html && view === "preview" ? (
+        <iframe className="file__preview" title={`${name} preview`} srcDoc={body} sandbox="allow-scripts" referrerPolicy="no-referrer" />
+      ) : (
+        <pre className="file__body" spellCheck={false}>
+          <code>{shown}</code>
+        </pre>
+      )}
     </div>
   );
 }
