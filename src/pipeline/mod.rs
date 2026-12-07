@@ -556,6 +556,14 @@ struct Classification {
     content_generation: Option<String>,
 }
 
+impl Classification {
+    fn html_page(&self) -> bool {
+        self.content_generation
+            .as_deref()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("page"))
+    }
+}
+
 fn default_type() -> String {
     "normal".into()
 }
@@ -1208,9 +1216,11 @@ impl Pipeline {
         // documents, and code, where the template has no {date} placeholder.
         // A report is only worth outlining for a cited web answer: documents and photos
         // keep the single-pass writer.
+        let html_page = cls.html_page();
         let long_form = req.mode.trim().eq_ignore_ascii_case("discussion")
             && document_context.is_none()
-            && pictures.is_empty();
+            && pictures.is_empty()
+            && !html_page;
         let system = with_place(
             with_today(if !pictures.is_empty() && document_context.is_none() {
                 if candidates.is_empty() {
@@ -1220,7 +1230,9 @@ impl Pipeline {
                 }
             } else {
                 prompts::fill(
-                    if document_context.is_some() {
+                    if html_page {
+                        prompts::HTML_PAGE_SYSTEM
+                    } else if document_context.is_some() {
                         prompts::DOCUMENT_SYSTEM
                     } else if cls.r#type == "coding" {
                         prompts::CODING_SYSTEM
@@ -3385,6 +3397,22 @@ mod tests {
             }
         }
         panic!("16000 chunks of one line stayed under the budget");
+    }
+
+    #[test]
+    fn page_content_generation_is_detected() {
+        let mut cls = Classification {
+            r#type: "normal".into(),
+            need_web_search: false,
+            needs_image_results: false,
+            needs_video_results: false,
+            content_generation: None,
+        };
+        assert!(!cls.html_page());
+        cls.content_generation = Some(String::new());
+        assert!(!cls.html_page());
+        cls.content_generation = Some(" page ".into());
+        assert!(cls.html_page());
     }
 
     #[tokio::test]

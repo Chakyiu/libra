@@ -84,3 +84,22 @@ describe("Answer links", () => {
     expect(render("ninth [9]")).toContain('data-missing=""');
   });
 });
+
+describe("generated files", () => {
+  it("generates index.html and displays it in the answer content view", () => {
+    const page = "<!doctype html><html><head><style>body{font-family:sans-serif}</style></head><body><h1>Generated page</h1><script>document.body.dataset.ready='yes'</script></body></html>";
+    const html = render(`Here is the page.\n\n\`\`\`file:index.html\n${page}\n\`\`\``);
+    expect(html).toContain("index.html");
+    expect(html).toContain("<iframe");
+    expect(html).toContain('title="index.html preview"');
+    expect(html).toContain('sandbox="allow-scripts"');
+    expect(html).toMatch(/srcdoc=/i);
+    expect(html).toContain("Generated page");
+  });
+
+  it("keeps a non-HTML file as source text", () => {
+    const html = render("```file:notes.txt\nhello\n```");
+    expect(html).not.toContain("<iframe");
+    expect(html).toContain("hello");
+  });
+});
