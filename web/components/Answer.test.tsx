@@ -1,13 +1,14 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import Answer from "@/components/Answer";
+import { cssColorToHex } from "@/lib/color";
 import { safeHref } from "@/lib/safeHref";
 
 const noop = () => {};
 
 /** Render one answer body the way the thread does, then return the HTML. */
-function render(text: string) {
-  return renderToStaticMarkup(<Answer text={text} turnKey="t" count={3} onCite={noop} onHover={noop} />);
+function render(text: string, writing = false) {
+  return renderToStaticMarkup(<Answer text={text} writing={writing} turnKey="t" count={3} onCite={noop} onHover={noop} />);
 }
 
 describe("safeHref", () => {
@@ -101,5 +102,64 @@ describe("generated files", () => {
     const html = render("```file:notes.txt\nhello\n```");
     expect(html).not.toContain("<iframe");
     expect(html).toContain("hello");
+  });
+});
+
+describe("Mermaid diagrams", () => {
+  it("renders a complete mermaid fence as an inline figure, not a code block or file", () => {
+    const html = render("Before\n\n```mermaid\ngraph TD; A-->B;\n```\n\nAfter");
+    expect(html).toContain('<figure class="mermaid"');
+    expect(html).toContain('data-state="loading"');
+    expect(html).toContain('aria-label="Mermaid flowchart"');
+    expect(html).toContain("Drawing diagram…");
+    expect(html).toContain("<p>Before</p>");
+    expect(html).toContain("<p>After</p>");
+    expect(html).not.toContain('class="lang-mermaid"');
+    expect(html).not.toContain('class="file"');
+  });
+
+  it("accepts mixed case and surrounding whitespace in the mermaid info string", () => {
+    expect(render("```  Mermaid   \ngraph TD; A-->B;\n```")).toContain('<figure class="mermaid"');
+  });
+
+  it("shows receiving copy without partial source while the fence is streaming", () => {
+    const html = render("Before\n\n```mermaid\ngraph TD; A-->B;", true);
+    expect(html).toContain("Receiving diagram…");
+    expect(html).toContain('role="status"');
+    expect(html).not.toContain("graph TD");
+  });
+
+  it("turns an unfinished fence into a readable error when streaming stops", () => {
+    const html = render("Before\n\n```mermaid\ngraph TD; A-->B;");
+    expect(html).toContain('data-state="error"');
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("This Mermaid block did not finish streaming.");
+    expect(html).toContain("Mermaid source");
+    expect(html).toContain("graph TD");
+  });
+
+  it("uses the empty-block error for an empty mermaid fence", () => {
+    const html = render("```mermaid\n\n```");
+    expect(html).toContain('data-state="error"');
+    expect(html).toContain("The Mermaid block is empty.");
+  });
+
+  it("renders multiple mermaid fences as independent figures", () => {
+    const html = render("```mermaid\ngraph TD; A-->B;\n```\n\n```mermaid\npie\n  \"A\" : 1\n```");
+    expect(html.match(/<figure class="mermaid"/g)).toHaveLength(2);
+  });
+});
+
+describe("cssColorToHex", () => {
+  it("converts the oklch tokens into colors Mermaid can adjust", () => {
+    expect(cssColorToHex("oklch(20% 0.018 70)")).toBe("#1b150d");
+    expect(cssColorToHex("oklch(93% 0.006 90)")).toBe("#e9e8e3");
+    expect(cssColorToHex("oklch(52% 0.10 28)")).toBe("#9a5048");
+  });
+
+  it("keeps ordinary hex and rgb colors usable", () => {
+    expect(cssColorToHex("#abc")).toBe("#aabbcc");
+    expect(cssColorToHex("rgb(42, 36, 31)")).toBe("#2a241f");
+    expect(cssColorToHex("color-mix(in oklch, red, blue)")).toBeNull();
   });
 });

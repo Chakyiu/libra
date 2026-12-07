@@ -318,6 +318,74 @@
 }
 .answer pre code { font-size: inherit; background: none; border: 0; padding: 0; }
 
+/* a Mermaid fence rendered in reading order */
+.answer .mermaid {
+  margin: 0 0 1.4em;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--surface);
+}
+.answer .mermaid__canvas {
+  padding: 16px;
+  overflow-x: auto;
+  text-align: center;
+}
+.answer .mermaid__status {
+  min-height: 96px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: calc(11 / 15 * 1rem);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.answer .mermaid__dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: pulse 1.1s ease-in-out infinite;
+}
+.answer .mermaid__svg { animation: mermaid-in 160ms ease-out; }
+.answer .mermaid__svg svg {
+  display: inline-block;
+  max-width: none;
+  height: auto;
+  background: transparent;
+  vertical-align: top;
+}
+@keyframes mermaid-in { from { opacity: 0; } to { opacity: 1; } }
+.answer .mermaid__problem { text-align: left; }
+.answer .mermaid__error {
+  font-family: var(--font-body);
+  font-size: calc(13.5 / 15 * 1rem);
+  line-height: 1.45;
+  color: var(--muted);
+}
+.answer .mermaid__error b { color: var(--accent); font-weight: 550; }
+.answer .mermaid__source { margin-top: 10px; }
+.answer .mermaid__source summary {
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: calc(11 / 15 * 1rem);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.answer .mermaid__source pre {
+  max-height: 14rem;
+  overflow: auto;
+  white-space: pre;
+  margin: 8px 0 0;
+}
+@media (max-width: 640px) {
+  .answer .mermaid__canvas { padding: 12px; }
+}
+
 /* a file the user asked for, with copy and download */
 .file {
   margin: 0 0 1.2em;

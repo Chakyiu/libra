@@ -24,6 +24,7 @@ One binary serves the API and the pre-built UI.
 ## What you get
 
 - **Cited answers, not links.** Every claim carries an `[n]` that points at the source it came from. Copy with citations, or export the turn as `.md`.
+- **Mermaid diagrams.** A fenced `mermaid` block renders inline as a chart in light or dark; invalid source stays readable instead of blanking the answer.
 - **Two lengths.** A short answer leads with the result and stops. A **discussion report** plans 4–6 sections from the same research and writes them one after another — still cited, still one stream.
 - **A research loop you can tune.** `Fast` runs one round of searches, `Balance` adds a follow-up round, `Deep` adds two. The same question, three levels of effort.
 - **Any model you already have.** Ollama, LM Studio, vLLM, OpenAI, OpenRouter, Anthropic, Gemini, or any OpenAI-compatible server — and a different model for the answer, the background chores, and the reranking.

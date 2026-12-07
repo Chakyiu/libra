@@ -3,8 +3,10 @@
 import { Fragment, createContext, memo, useContext, useMemo } from "react";
 import Markdown, { MarkdownToJSX, RuleType } from "markdown-to-jsx";
 import FileBlock from "@/components/FileBlock";
+import MermaidBlock from "@/components/MermaidBlock";
 import { linkCitations, parseCiteHref, trimPartial } from "@/lib/cite";
 import { fileFromLang, promoteFiles } from "@/lib/files";
+import { MERMAID_INCOMPLETE, markIncompleteMermaid } from "@/lib/mermaidFence";
 import { useLit } from "@/lib/lit";
 import { safeHref } from "@/lib/safeHref";
 
@@ -76,27 +78,33 @@ function Table(props: React.TableHTMLAttributes<HTMLTableElement>) {
   );
 }
 
-const OPTIONS: MarkdownToJSX.Options = {
-  forceBlock: true,
-  forceWrapper: true,
-  wrapper: Fragment,
-  disableParsingRawHTML: true,
-  overrides: {
-    a: { component: Anchor },
-    table: { component: Table },
-    img: { props: { loading: "lazy", referrerPolicy: "no-referrer" } },
-  },
-  renderRule(next, node, _renderChildren, state) {
-    if (node.type === RuleType.codeBlock) {
-      const file = fileFromLang(node.lang);
-      if (file) return <FileBlock key={state.key} name={file.name} text={node.text} />;
-    }
-    return next();
-  },
-};
+function markdownOptions(writing: boolean): MarkdownToJSX.Options {
+  return {
+    forceBlock: true,
+    forceWrapper: true,
+    wrapper: Fragment,
+    disableParsingRawHTML: true,
+    overrides: {
+      a: { component: Anchor },
+      table: { component: Table },
+      img: { props: { loading: "lazy", referrerPolicy: "no-referrer" } },
+    },
+    renderRule(next, node, _renderChildren, state) {
+      if (node.type === RuleType.codeBlock) {
+        const lang = node.lang?.trim().toLowerCase();
+        if (lang === "mermaid") return <MermaidBlock key={state.key} source={node.text} />;
+        if (lang === MERMAID_INCOMPLETE) return <MermaidBlock key={state.key} source={node.text} incomplete writing={writing} />;
+        const file = fileFromLang(node.lang);
+        if (file) return <FileBlock key={state.key} name={file.name} text={node.text} />;
+      }
+      return next();
+    },
+  };
+}
 
-const Prose = memo(function Prose({ source }: { source: string }) {
-  return <Markdown options={OPTIONS}>{source}</Markdown>;
+const Prose = memo(function Prose({ source, writing }: { source: string; writing: boolean }) {
+  const options = useMemo(() => markdownOptions(writing), [writing]);
+  return <Markdown options={options}>{source}</Markdown>;
 });
 
 type AnswerProps = CiteHandlers & {
@@ -106,12 +114,12 @@ type AnswerProps = CiteHandlers & {
 
 /** The answer column: serif prose whose [n] citations become chips tied to the sources rail. */
 export default function Answer({ text, writing, turnKey, count, onCite, onHover }: AnswerProps) {
-  const source = useMemo(() => promoteFiles(linkCitations(writing ? trimPartial(text) : text)), [text, writing]);
+  const source = useMemo(() => promoteFiles(markIncompleteMermaid(linkCitations(writing ? trimPartial(text) : text))), [text, writing]);
   const handlers = useMemo(() => ({ turnKey, count, onCite, onHover }), [turnKey, count, onCite, onHover]);
   return (
     <CiteContext.Provider value={handlers}>
       <article className={`answer${writing ? " is-writing" : ""}`}>
-        <Prose source={source} />
+        <Prose source={source} writing={!!writing} />
       </article>
     </CiteContext.Provider>
   );
