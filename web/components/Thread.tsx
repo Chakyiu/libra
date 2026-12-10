@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import Scope, { onPasteImages, useAttachments, useFileDrop } from "@/components/Scope";
 import { ImageStrip } from "@/components/ImageStrip";
 import { KindFilter, SheetState, SourcesPanel, SourcesSheet } from "@/components/Sources";
@@ -168,7 +167,6 @@ function Composer({
 type Status = "loading" | "ready" | "missing" | "error";
 
 export default function Thread({ chatId, seed }: { chatId: string; seed: string | null }) {
-  const router = useRouter();
   const { chats, reload, settle, setLive } = useThreads();
   const [model] = useAnswerModel();
   const att = useAttachments(chatId);
@@ -325,13 +323,13 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
     if (run?.busy || run?.turns.some((t) => t.question === seed)) {
       seeded.current = true;
       clearHandoff(chatId);
-      router.replace(`/?chat=${chatId}`, { scroll: false });
+      window.history.replaceState(null, "", `/?chat=${chatId}`);
       return;
     }
     const timer = window.setTimeout(() => {
       seeded.current = true;
       clearHandoff(chatId);
-      router.replace(`/?chat=${chatId}`, { scroll: false });
+      window.history.replaceState(null, "", `/?chat=${chatId}`);
       send(seed, handoff?.selected ?? []);
     }, 0);
     return () => window.clearTimeout(timer);
