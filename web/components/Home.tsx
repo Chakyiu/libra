@@ -2,7 +2,6 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import Scope, { onPasteImages, useAttachments, useFileDrop } from "@/components/Scope";
 import { ImageStrip } from "@/components/ImageStrip";
 import Topbar, { VERSION, useHost } from "@/components/Topbar";
@@ -45,7 +44,6 @@ function StatusStrip() {
 }
 
 export default function Home() {
-  const router = useRouter();
   const host = useHost();
   const { chats } = useThreads();
   const { needsProvider } = useInstance();
@@ -64,7 +62,8 @@ export default function Home() {
     const question = q.trim();
     if (!question || att.uploading || needsProvider) return;
     handOff(draft, { files: att.files, selected: att.selected });
-    router.push(`/?chat=${draft}&q=${encodeURIComponent(question)}`);
+    // The static-export router can fall back to /index.txt; this is a same-page query change.
+    window.history.pushState(null, "", `/?chat=${draft}&q=${encodeURIComponent(question)}`);
   }
 
   const recent = chats.filter((c) => cleanTitle(c.title)).slice(0, 3);
