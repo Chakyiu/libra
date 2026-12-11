@@ -251,6 +251,7 @@ async fn run_prompt(app: &Arc<App>, job: &Job, run_id: i64) -> anyhow::Result<Ou
         disabled_widgets: Vec::new(),
         depth: String::new(),
         mode: String::new(),
+        use_memory: Some(false),
     };
     // Not awaited: an answer that runs past the budget is still stored as a thread.
     tokio::spawn(async move {

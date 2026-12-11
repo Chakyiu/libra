@@ -19,6 +19,7 @@ pub enum BlockType {
     Calculation,
     Time,
     Document,
+    Memory,
     Message,
     Answered,
     /// One round of "decide what to search, then search it".
@@ -102,6 +103,15 @@ impl Block {
             block_type: BlockType::Thought,
             message: text.to_string(),
             data: None,
+            extra: None,
+        }
+    }
+
+    pub fn memory(data: Value) -> Self {
+        Self {
+            block_type: BlockType::Memory,
+            message: "memory".into(),
+            data: Some(data),
             extra: None,
         }
     }

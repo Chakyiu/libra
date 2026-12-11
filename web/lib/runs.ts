@@ -101,6 +101,7 @@ export function startRun(opts: {
   depth: string;
   /** "answer" | "discussion" — a long-form report written section by section */
   mode: string;
+  memory: boolean;
   prior: Turn[];
   reload: () => void;
   settle: () => void;
@@ -177,6 +178,7 @@ export function startRun(opts: {
           ...(opts.model ? { model: opts.model, models: { answer: opts.model } } : {}),
           depth: opts.depth || "balance",
           mode: opts.mode || "answer",
+          use_memory: opts.memory,
           message_history: history,
           files: opts.fileIds,
         },

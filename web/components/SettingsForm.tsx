@@ -465,7 +465,7 @@ function AnsweringPanel({ s, set, onAddProvider }: { s: Settings; set: SetField;
             label="Embedding model"
             help={
               embedding.length
-                ? "Embeds uploaded files so questions can be answered from them."
+                ? "Embeds uploaded files and memory so questions can recall them."
                 : "None of your providers lists an embedding model, so files can’t be attached yet."
             }
           >
@@ -495,6 +495,17 @@ function AnsweringPanel({ s, set, onAddProvider }: { s: Settings; set: SetField;
       </Row>
       <Row label="Sources per answer" help={`How many results the answer model reads and can cite. ${s.rerankLimit} currently.`}>
         <input type="range" min={1} max={50} value={s.rerankLimit ?? 7} onChange={(e) => set("rerankLimit", Number(e.target.value))} aria-label="Sources per answer" />
+      </Row>
+
+      <p className="kicker panel__sub">Memory</p>
+      <Row label="Use saved memory" help="Recall explicit facts from the Memory page while answers are written. Memory never affects search planning and pauses when answering from attached files.">
+        <Switch checked={s.memoryEnabled !== false} onChange={(v) => set("memoryEnabled", v)} label="Use saved memory" />
+      </Row>
+      <Row label="Local-only memory" help="When on, memory recall is skipped if the embedding or answer provider is remote. Turn this off only if sending saved facts to those providers is acceptable.">
+        <Switch checked={s.memoryLocalOnly !== false} onChange={(v) => set("memoryLocalOnly", v)} label="Local-only memory" />
+      </Row>
+      <Row label="Memories per answer" help={`How many relevant saved facts an answer can use. ${s.memoryLimit ?? 5} currently.`}>
+        <input type="range" min={1} max={10} value={s.memoryLimit ?? 5} onChange={(e) => set("memoryLimit", Number(e.target.value))} aria-label="Memories per answer" />
       </Row>
 
       <p className="kicker panel__sub">Widgets</p>
@@ -907,6 +918,20 @@ function DataPanel() {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
 
+  async function clearMemories() {
+    if (!window.confirm("Delete every saved memory? Threads and uploaded files stay as they are.")) return;
+    setBusy(true);
+    setNote("");
+    try {
+      await api("/api/memories", { method: "DELETE" });
+      setNote("Deleted saved memories.");
+    } catch (e: any) {
+      setNote(`Could not delete saved memories: ${e.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function deleteAll() {
     if (!window.confirm("Delete every thread on this instance? Their answers and uploaded files go too. Settings stay as they are.")) return;
     setBusy(true);
@@ -946,6 +971,11 @@ function DataPanel() {
       </Row>
       <Row label="Version" help="The web UI build served by this instance.">
         <span className="meta">{VERSION ? `v${VERSION}` : "—"}</span>
+      </Row>
+      <Row label="Delete saved memory" help="Removes every explicit fact saved on the Memory page. Threads are not deleted.">
+        <button type="button" className="btn" onClick={clearMemories} disabled={busy}>
+          Delete memory…
+        </button>
       </Row>
       <Row label="Delete all threads" help={note || "Removes every thread, its answers and its uploaded files from this instance."} last danger>
         <button type="button" className="btn" onClick={deleteAll} disabled={busy || !chats.length}>

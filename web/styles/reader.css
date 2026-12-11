@@ -969,3 +969,12 @@
   .datum__days { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .datum__days > div:nth-child(n + 4) { display: none; }
 }
+
+
+.cite--memory { font-family:var(--font-mono); }
+.remember-pop { position:absolute; right:0; top:calc(100% + 8px); z-index:20; width:min(360px, calc(100vw - 32px)); padding:12px; border:1px solid var(--border); border-radius:12px; background:var(--bg); box-shadow:0 14px 40px rgb(0 0 0 / .18); }
+.remember-pop label { display:grid; gap:4px; margin-bottom:9px; color:var(--muted); font-size:12px; }
+.remember-pop input,.remember-pop textarea { width:100%; }
+.remember-pop>div { display:flex; justify-content:flex-end; gap:8px; }
+.remember-pop__error { color:var(--accent); font-size:12px; }
+.answer-actions { position:relative; }

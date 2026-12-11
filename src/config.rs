@@ -75,6 +75,9 @@ pub struct Config {
     pub num_web_results: usize,
     pub rerank_limit: usize,
     pub document_chunk_limit: usize,
+    pub memory_enabled: bool,
+    pub memory_local_only: bool,
+    pub memory_limit: usize,
     pub country: String,
     pub language: String,
     pub freshness: String,
@@ -232,6 +235,9 @@ impl Config {
             num_web_results: 20,
             rerank_limit: 7,
             document_chunk_limit: 12,
+            memory_enabled: true,
+            memory_local_only: true,
+            memory_limit: 5,
             country: "auto".into(),
             language: "auto".into(),
             freshness: "noLimit".into(),
@@ -334,6 +340,9 @@ impl Config {
             "numWebResults": self.num_web_results,
             "rerankLimit": self.rerank_limit,
             "documentChunkLimit": self.document_chunk_limit,
+            "memoryEnabled": self.memory_enabled,
+            "memoryLocalOnly": self.memory_local_only,
+            "memoryLimit": self.memory_limit,
             "country": self.country,
             "language": self.language,
             "freshness": self.freshness,
@@ -415,6 +424,9 @@ impl Config {
         n!("numWebResults", self.num_web_results);
         n!("rerankLimit", self.rerank_limit);
         n!("documentChunkLimit", self.document_chunk_limit);
+        b!("memoryEnabled", self.memory_enabled);
+        b!("memoryLocalOnly", self.memory_local_only);
+        n!("memoryLimit", self.memory_limit);
         s!("country", self.country);
         s!("language", self.language);
         s!("freshness", self.freshness);

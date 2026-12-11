@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod api;
 mod automator;
 mod blocks;
@@ -9,6 +11,7 @@ mod error;
 mod fetch;
 mod llm;
 mod media;
+mod memory;
 mod notify;
 mod pipeline;
 mod prompts;

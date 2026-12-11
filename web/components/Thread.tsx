@@ -12,7 +12,7 @@ import { useAnswerModel, useInstance } from "@/components/instance";
 import { isTyping } from "@/components/shell-context";
 import { useThreads } from "@/components/threads";
 import { ApiError, Chat, ChatMessage, api } from "@/lib/api";
-import { citationsIn } from "@/lib/cite";
+import { citationKeysIn } from "@/lib/cite";
 import { cleanTitle, sameQuestionKey } from "@/lib/format";
 import { clearHandoff, peekHandoff } from "@/lib/handoff";
 import { flash, hover } from "@/lib/lit";
@@ -211,6 +211,7 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
         model,
         depth: getPref("depth"),
         mode: getPref("mode"),
+        memory: getPref("memory"),
         prior: turnsRef.current,
         reload,
         settle,
@@ -381,12 +382,12 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
       seen.current = 0;
       return;
     }
-    const refs = citationsIn(live.answer);
+    const refs = citationKeysIn(live.answer);
     for (const n of refs.slice(seen.current)) flash(`${live.key}:${n}`);
     seen.current = refs.length;
   }, [live?.key, live?.answer]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const revealSource = useCallback((turnKey: string, n: number) => {
+  const revealSource = useCallback((turnKey: string, n: string) => {
     const box = railScroller.current;
     const card = box?.querySelector<HTMLElement>(`[data-source="${turnKey}:${n}"]`);
     if (!box || !card) return;
@@ -398,12 +399,13 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
   }, []);
 
   const onCite = useCallback(
-    (index: number, n: number) => {
+    (index: number, n: string) => {
       const turn = turnsRef.current[index];
       if (!turn) return;
       setActive(index);
-      const source = sourcesOf(turn.blocks)[n - 1];
-      setKind((k) => (k !== "all" && source && kindOf(source.url) !== k ? "all" : k));
+      const memory = n.startsWith("m");
+      const source = memory ? undefined : sourcesOf(turn.blocks)[Number(n) - 1];
+      setKind((k) => (k !== "all" && ((memory && k !== "memory") || (!memory && source && kindOf(source.url) !== k)) ? "all" : k));
       flash(`${turn.key}:${n}`, 1600);
       if (narrow) {
         const opening = sheet === "closed";
@@ -417,7 +419,7 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
     [narrow, sheet, revealSource],
   );
 
-  const onHover = useCallback((index: number, n: number | null) => {
+  const onHover = useCallback((index: number, n: string | null) => {
     if (n == null) return hover(null);
     const turn = turnsRef.current[index];
     if (!turn) return;
@@ -531,6 +533,7 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
                 <TurnView
                   key={t.key}
                   turn={t}
+                  chatId={chatId}
                   index={i}
                   last={i === turns.length - 1}
                   busy={busy}

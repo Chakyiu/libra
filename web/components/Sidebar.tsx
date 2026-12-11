@@ -3,7 +3,7 @@
 import { Fragment, useMemo } from "react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { CloseIcon, CompassIcon, GearIcon, Mark, MenuIcon, PlusIcon, TimerIcon } from "@/components/icons";
+import { BookmarkIcon, CloseIcon, CompassIcon, GearIcon, Mark, MenuIcon, PlusIcon, TimerIcon } from "@/components/icons";
 import { useInstance } from "@/components/instance";
 import { useShell } from "@/components/shell-context";
 import { useThreads } from "@/components/threads";
@@ -13,6 +13,7 @@ import { Group, cleanTitle, groupOf, plural, threadTime, toDate } from "@/lib/fo
 const TOOLS = [
   { href: "/discover/", label: "Discover", Icon: CompassIcon },
   { href: "/automator/", label: "Automator", Icon: TimerIcon },
+  { href: "/memory/", label: "Memory", Icon: BookmarkIcon },
 ];
 
 export default function Sidebar() {

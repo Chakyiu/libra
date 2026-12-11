@@ -257,10 +257,13 @@ type ScopeProps = {
 
 export default function Scope({ files, selected, onSelect, onAttach, uploading, disabled }: ScopeProps) {
   const input = useRef<HTMLInputElement>(null);
-  const { models } = useInstance();
+  const { models, settings } = useInstance();
   const [model, setModel] = useAnswerModel();
   const depth = usePref("depth");
   const mode = usePref("mode");
+  const memory = usePref("memory");
+  const documentMode = files.some((f) => selected.includes(f.id) && !isImageRef(f));
+  const memoryOff = settings?.memoryEnabled === false;
   const toggle = (id: string) => onSelect(selected.includes(id) ? selected.filter((x) => x !== id) : [...selected, id]);
 
   return (
@@ -291,6 +294,17 @@ export default function Scope({ files, selected, onSelect, onAttach, uploading, 
             <span>{f.name}</span>
           </button>
         ))}
+        <button
+          type="button"
+          className="chip chip--memory"
+          aria-pressed={memory && !documentMode && !memoryOff}
+          onClick={() => setPref("memory", !memory)}
+          disabled={disabled || documentMode || memoryOff}
+          title={memoryOff ? "Memory is off in Settings → Answering" : documentMode ? "Memory pauses while answering from attached text files" : "Include saved memory in answers"}
+        >
+          <i className="chip__led" />
+          {documentMode ? "Memory paused" : "Memory"}
+        </button>
         <button
           type="button"
           className="chip chip--action"

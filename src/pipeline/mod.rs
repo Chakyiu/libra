@@ -518,6 +518,9 @@ pub struct AskRequest {
     /// "answer" (default) or "discussion" — a long-form report written section by section.
     #[serde(default)]
     pub mode: String,
+    /// Composer memory switch. `None` follows the instance-level memory setting.
+    #[serde(default)]
+    pub use_memory: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -940,6 +943,41 @@ impl Pipeline {
         } else {
             None
         };
+        // Memory recall is answer-side retrieval only. It never participates in planning,
+        // classification, widget choice, or any outbound search query.
+        let memory_recall = if document_context.is_none()
+            && !from_history
+            && cfg.memory_enabled
+            && req.use_memory.unwrap_or(true)
+        {
+            match cut(
+                &turn.cancel,
+                &tx,
+                crate::memory::recall(&self.db, &cfg, &self.http, &search_query, &answer_model),
+            )
+            .await
+            {
+                Ok(found) => found,
+                Err(_) => return self.give_up(&turn, &answer, &blocks, &tx).await,
+            }
+        } else {
+            crate::memory::Recall::default()
+        };
+        let memory_hits = memory_recall.hits.clone();
+        let memory_block_text = crate::memory::memory_prompt(&memory_hits);
+        if !memory_hits.is_empty() {
+            let ids = memory_hits
+                .iter()
+                .map(|hit| hit.memory.id.clone())
+                .collect::<Vec<_>>();
+            let db = self.db.clone();
+            let now = cfg.now();
+            tokio::spawn(async move {
+                if let Err(e) = db.touch_memories(&ids, &now).await {
+                    tracing::warn!("could not mark memories recalled: {e}");
+                }
+            });
+        }
         let pictures = if req.files.is_empty() {
             Vec::new()
         } else {
@@ -1175,6 +1213,11 @@ impl Pipeline {
         } else {
             build_references(&candidates)
         };
+        if !memory_hits.is_empty() {
+            let memory_block = Block::memory(crate::memory::memory_block_data(&memory_hits));
+            blocks.push(memory_block.clone());
+            Self::emit_block(&tx, memory_block);
+        }
         if !from_history {
             let ref_block = Block::references(candidates.clone());
             blocks.push(ref_block.clone());
@@ -1244,6 +1287,11 @@ impl Pipeline {
             }),
             &located,
         );
+        let system = if memory_hits.is_empty() {
+            system
+        } else {
+            format!("{system}{}", crate::memory::memory_rules())
+        };
         let user_prompt = if let Some(chunks) = &document_context {
             prompts::fill(
                 prompts::DOCUMENT_USER,
@@ -1265,6 +1313,7 @@ impl Pipeline {
                     ("references", &references),
                     ("query", &req.query),
                     ("prior", &prior_block(&req.message_history)),
+                    ("memory", &memory_block_text),
                 ],
             )
         };
@@ -1323,6 +1372,11 @@ impl Pipeline {
                 )),
                 &located,
             );
+            let system = if memory_hits.is_empty() {
+                system
+            } else {
+                format!("{system}{}", crate::memory::memory_rules())
+            };
             let contents = outline
                 .iter()
                 .map(|s| format!("- {s}"))
@@ -1355,6 +1409,7 @@ impl Pipeline {
                             ("section", section),
                             ("brief", brief),
                             ("references", &references),
+                            ("memory", &memory_block_text),
                         ],
                     ),
                     &facts,
@@ -1466,6 +1521,8 @@ impl Pipeline {
                 "rerank_model": rerank_model,
                 "elapsed_ms": started.elapsed().as_millis(),
                 "sources": candidates.len(),
+                "memories": memory_hits.len(),
+                "memory_skipped": memory_recall.skipped,
                 "search_query": search_queries.first().cloned().unwrap_or(search_query.clone()),
                 "search_queries": search_queries,
                 "depth": depth.as_str(),

@@ -27,6 +27,8 @@ export type Prefs = {
   depth: "fast" | "balance" | "deep";
   /** a short cited answer, or a long-form report written section by section */
   mode: "answer" | "discussion";
+  /** include saved memory in answers */
+  memory: boolean;
 };
 
 export const SIZE_MIN = 13;
@@ -46,6 +48,7 @@ export const PREF_DEFAULTS: Prefs = {
   model: "",
   depth: "balance",
   mode: "answer",
+  memory: true,
 };
 
 const KEY: Record<keyof Prefs, string> = {
@@ -60,6 +63,7 @@ const KEY: Record<keyof Prefs, string> = {
   model: "libra:model",
   depth: "libra:depth",
   mode: "libra:mode",
+  memory: "libra:memory",
 };
 
 const listeners = new Set<() => void>();
@@ -86,6 +90,7 @@ function parse<K extends keyof Prefs>(key: K, raw: string | null): Prefs[K] {
       return (Number.isFinite(n) && (n === 0 || (n >= 28 && n <= 80)) ? n : fallback) as Prefs[K];
     }
     case "rail":
+    case "memory":
       return (raw !== "0") as Prefs[K];
     case "depth":
       return (raw === "fast" || raw === "deep" ? raw : "balance") as Prefs[K];
