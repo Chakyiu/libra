@@ -84,6 +84,21 @@ export function sourcesOf(blocks: Block[]): SearchResult[] {
 
 export const hasReferences = (blocks: Block[]) => blocks.some((b) => b.type === "references");
 
+export type MemoryItem = {
+  n: number;
+  id: string;
+  kind: string;
+  title: string;
+  content: string;
+  updated_at: string;
+  source_chat_id?: string;
+};
+
+export function memoriesOf(blocks: Block[]): MemoryItem[] {
+  const memory = blocks.find((b) => b.type === "memory");
+  return Array.isArray(memory?.data?.items) ? memory!.data.items : [];
+}
+
 export function relatedOf(blocks: Block[]): string[] {
   const rel = blocks.find((b) => b.type === "related");
   return Array.isArray(rel?.data?.questions) ? rel!.data.questions : [];
@@ -130,6 +145,7 @@ export type Stats = {
   elapsedMs?: number;
   model?: string;
   searchQuery?: string;
+  memorySkipped?: string;
 };
 
 /** Timing and model come from the closing `answered` block, which is only stored, not streamed. */
@@ -139,5 +155,6 @@ export function statsOf(turn: Turn): Stats {
     elapsedMs: closing?.data?.elapsed_ms ?? turn.elapsedMs,
     model: closing?.data?.model ?? turn.model,
     searchQuery: closing?.data?.search_query,
+    memorySkipped: closing?.data?.memory_skipped,
   };
 }

@@ -198,6 +198,8 @@ pub const ANSWER_USER: &str = r#"User question: {query}
 Reference material:
 {references}
 
+{memory}
+
 Answer the user question now. A script, a how-to, or a request for commands gets the full script or the commands, using the conversation for the subject (the system, the tool, the language). If the reference material has no sources, answer from standard practice and say in one sentence that no page was checked. Do not ask the user to repeat the question.
 "#;
 
@@ -240,6 +242,8 @@ Write the body of this section: {section}
 {brief}
 Reference material:
 {references}
+
+{memory}
 "#;
 
 pub const CODING_SYSTEM: &str = r#"You are Libra, an expert software engineer. You are given reference material from documentation and code search plus the user's question.

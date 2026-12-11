@@ -12,37 +12,40 @@ import { safeHref } from "@/lib/safeHref";
 
 type CiteHandlers = {
   turnKey: string;
-  /** sources available to this answer; citations past it have nothing to point at */
+  /** web sources available to this answer; citations past it have nothing to point at */
   count: number;
-  onCite: (n: number) => void;
-  onHover: (n: number | null) => void;
+  /** memory hits available to this answer */
+  memoryCount: number;
+  onCite: (key: string) => void;
+  onHover: (key: string | null) => void;
 };
 
 const CiteContext = createContext<CiteHandlers | null>(null);
 
-function Cite({ n }: { n: number }) {
+function Cite({ token, memory }: { token: string; memory?: boolean }) {
   const ctx = useContext(CiteContext);
-  const lit = useLit(`${ctx?.turnKey}:${n}`);
-  const missing = !ctx || n > ctx.count;
+  const lit = useLit(`${ctx?.turnKey}:${token}`);
+  const n = Number(memory ? token.slice(1) : token);
+  const missing = !ctx || n > (memory ? ctx.memoryCount : ctx.count);
   if (missing) {
     return (
-      <span className="cite" data-missing="" title="No matching source">
-        {n}
+      <span className={`cite${memory ? " cite--memory" : ""}`} data-missing="" title={memory ? "No matching memory" : "No matching source"}>
+        {memory ? `M${n}` : n}
       </span>
     );
   }
   return (
     <button
       type="button"
-      className={`cite${lit ? " is-lit" : ""}`}
-      aria-label={`Source ${n}`}
-      onMouseEnter={() => ctx.onHover(n)}
+      className={`cite${memory ? " cite--memory" : ""}${lit ? " is-lit" : ""}`}
+      aria-label={memory ? `Memory ${n}` : `Source ${n}`}
+      onMouseEnter={() => ctx.onHover(token)}
       onMouseLeave={() => ctx.onHover(null)}
-      onFocus={() => ctx.onHover(n)}
+      onFocus={() => ctx.onHover(token)}
       onBlur={() => ctx.onHover(null)}
-      onClick={() => ctx.onCite(n)}
+      onClick={() => ctx.onCite(token)}
     >
-      {n}
+      {memory ? `M${n}` : n}
     </button>
   );
 }
@@ -50,14 +53,15 @@ function Cite({ n }: { n: number }) {
 function Anchor({ href, children, ...rest }: { href?: string; children?: React.ReactNode }) {
   const refs = parseCiteHref(href);
   if (refs) {
-    return refs.length > 1 ? (
+    const tokens = refs.ns.map((n) => (refs.memory ? `m${n}` : String(n)));
+    return tokens.length > 1 ? (
       <span className="cite-group">
-        {refs.map((n) => (
-          <Cite key={n} n={n} />
+        {tokens.map((token) => (
+          <Cite key={token} token={token} memory={refs.memory} />
         ))}
       </span>
     ) : (
-      <Cite n={refs[0]} />
+      <Cite token={tokens[0]} memory={refs.memory} />
     );
   }
   const url = safeHref(href);
@@ -113,9 +117,9 @@ type AnswerProps = CiteHandlers & {
 };
 
 /** The answer column: serif prose whose [n] citations become chips tied to the sources rail. */
-export default function Answer({ text, writing, turnKey, count, onCite, onHover }: AnswerProps) {
+export default function Answer({ text, writing, turnKey, count, memoryCount, onCite, onHover }: AnswerProps) {
   const source = useMemo(() => promoteFiles(markIncompleteMermaid(linkCitations(writing ? trimPartial(text) : text))), [text, writing]);
-  const handlers = useMemo(() => ({ turnKey, count, onCite, onHover }), [turnKey, count, onCite, onHover]);
+  const handlers = useMemo(() => ({ turnKey, count, memoryCount, onCite, onHover }), [turnKey, count, memoryCount, onCite, onHover]);
   return (
     <CiteContext.Provider value={handlers}>
       <article className={`answer${writing ? " is-writing" : ""}`}>

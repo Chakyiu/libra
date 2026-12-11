@@ -8,7 +8,7 @@ const noop = () => {};
 
 /** Render one answer body the way the thread does, then return the HTML. */
 function render(text: string, writing = false) {
-  return renderToStaticMarkup(<Answer text={text} writing={writing} turnKey="t" count={3} onCite={noop} onHover={noop} />);
+  return renderToStaticMarkup(<Answer text={text} writing={writing} turnKey="t" count={3} memoryCount={2} onCite={noop} onHover={noop} />);
 }
 
 describe("safeHref", () => {
@@ -83,6 +83,17 @@ describe("Answer links", () => {
 
   it("leaves a citation past the given sources inert", () => {
     expect(render("ninth [9]")).toContain('data-missing=""');
+  });
+
+  it("turns [M1] into a distinct memory citation chip", () => {
+    const html = render("remembered [M1]");
+    expect(html).toContain('aria-label="Memory 1"');
+    expect(html).toContain("cite--memory");
+    expect(html).not.toContain("href=");
+  });
+
+  it("leaves a memory citation past the recalled memories inert", () => {
+    expect(render("remembered [M3]")).toContain('data-missing=""');
   });
 });
 

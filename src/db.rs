@@ -78,6 +78,24 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX IF NOT EXISTS idx_job_runs ON job_runs(job_id, id DESC);
     "#,
+    r#"
+    CREATE TABLE IF NOT EXISTS memories (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL DEFAULT 'fact',
+      title TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL,
+      pinned INTEGER NOT NULL DEFAULT 0,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      source_chat_id TEXT NOT NULL DEFAULT '',
+      source_message_id TEXT NOT NULL DEFAULT '',
+      embedding BLOB,
+      embedding_model TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      last_recalled_at TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_memories_recall ON memories(enabled, pinned, updated_at);
+    "#,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +142,41 @@ pub struct ChatMessage {
 
 fn done_status() -> String {
     "done".into()
+}
+
+/// A durable user memory. Slice 1 writes only manual `fact` rows; the embedding stays
+/// in SQLite and is skipped during serialization so memory text never leaves the API by accident.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryRow {
+    pub id: String,
+    #[serde(default = "fact_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default = "memory_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub source_chat_id: String,
+    #[serde(default)]
+    pub source_message_id: String,
+    #[serde(skip)]
+    pub embedding: Vec<f32>,
+    #[serde(default)]
+    pub embedding_model: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub last_recalled_at: String,
+}
+
+fn fact_kind() -> String {
+    "fact".into()
+}
+fn memory_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -351,6 +404,10 @@ impl Db {
             .execute(&self.pool)
             .await?;
         sqlx::query("DELETE FROM messages WHERE chat_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("UPDATE memories SET source_chat_id = '', source_message_id = '' WHERE source_chat_id = ? AND kind = 'fact'")
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -721,6 +778,123 @@ impl Db {
             .collect())
     }
 
+    // --------------------------------------------------------------- memory
+
+    pub async fn save_memory(&self, m: &MemoryRow) -> anyhow::Result<()> {
+        sqlx::query(
+            r#"INSERT INTO memories
+                (id, kind, title, content, pinned, enabled, source_chat_id, source_message_id,
+                 embedding, embedding_model, created_at, updated_at, last_recalled_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, title = excluded.title,
+                 content = excluded.content, pinned = excluded.pinned, enabled = excluded.enabled,
+                 source_chat_id = excluded.source_chat_id, source_message_id = excluded.source_message_id,
+                 embedding = excluded.embedding, embedding_model = excluded.embedding_model,
+                 updated_at = excluded.updated_at, last_recalled_at = excluded.last_recalled_at"#,
+        )
+        .bind(&m.id)
+        .bind(&m.kind)
+        .bind(&m.title)
+        .bind(&m.content)
+        .bind(m.pinned)
+        .bind(m.enabled)
+        .bind(&m.source_chat_id)
+        .bind(&m.source_message_id)
+        .bind(if m.embedding.is_empty() {
+            None
+        } else {
+            Some(encode_embedding(&m.embedding))
+        })
+        .bind(&m.embedding_model)
+        .bind(&m.created_at)
+        .bind(&m.updated_at)
+        .bind(&m.last_recalled_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_memory(&self, id: &str) -> anyhow::Result<Option<MemoryRow>> {
+        let row = sqlx::query(&format!("{MEMORY_SELECT} WHERE id = ?"))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.as_ref().map(memory_from_row))
+    }
+
+    pub async fn list_memories(
+        &self,
+        query: &str,
+        kind: &str,
+        status: &str,
+        active_embedding_model: &str,
+    ) -> anyhow::Result<Vec<MemoryRow>> {
+        let rows = sqlx::query(&format!(
+            "{MEMORY_SELECT} ORDER BY pinned DESC, updated_at DESC"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        let needle = query.trim().to_lowercase();
+        Ok(rows
+            .iter()
+            .map(memory_from_row)
+            .filter(|m| {
+                (kind.is_empty() || m.kind == kind)
+                    && (needle.is_empty()
+                        || m.title.to_lowercase().contains(&needle)
+                        || m.content.to_lowercase().contains(&needle))
+                    && match status {
+                        "" | "all" => true,
+                        "pinned" => m.pinned,
+                        "paused" => !m.enabled,
+                        "active" => m.enabled,
+                        "unindexed" => m.embedding.is_empty(),
+                        "stale" => {
+                            !m.embedding.is_empty()
+                                && !active_embedding_model.is_empty()
+                                && m.embedding_model != active_embedding_model
+                        }
+                        _ => true,
+                    }
+            })
+            .collect())
+    }
+
+    pub async fn enabled_memories(&self) -> anyhow::Result<Vec<MemoryRow>> {
+        let rows = sqlx::query(&format!(
+            "{MEMORY_SELECT} WHERE enabled = 1 ORDER BY pinned DESC, updated_at DESC"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(memory_from_row).collect())
+    }
+
+    pub async fn delete_memory(&self, id: &str) -> anyhow::Result<bool> {
+        let res = sqlx::query("DELETE FROM memories WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn clear_memories(&self) -> anyhow::Result<u64> {
+        let res = sqlx::query("DELETE FROM memories")
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn touch_memories(&self, ids: &[String], now: &str) -> anyhow::Result<()> {
+        for id in ids {
+            sqlx::query("UPDATE memories SET last_recalled_at = ? WHERE id = ?")
+                .bind(now)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
     // ------------------------------------------------------------- automator
 
     pub async fn list_jobs(&self) -> anyhow::Result<Vec<Job>> {
@@ -894,6 +1068,29 @@ impl Db {
                 chat_id: r.get("chat_id"),
             })
             .collect())
+    }
+}
+
+const MEMORY_SELECT: &str = "SELECT id, kind, title, content, pinned, enabled, source_chat_id,
+                             source_message_id, embedding, embedding_model, created_at, updated_at,
+                             last_recalled_at FROM memories";
+
+fn memory_from_row(r: &sqlx::sqlite::SqliteRow) -> MemoryRow {
+    let blob = r.get::<Option<Vec<u8>>, _>("embedding").unwrap_or_default();
+    MemoryRow {
+        id: r.get("id"),
+        kind: r.get("kind"),
+        title: r.get("title"),
+        content: r.get("content"),
+        pinned: r.get::<i64, _>("pinned") != 0,
+        enabled: r.get::<i64, _>("enabled") != 0,
+        source_chat_id: r.get("source_chat_id"),
+        source_message_id: r.get("source_message_id"),
+        embedding: decode_embedding(&blob),
+        embedding_model: r.get("embedding_model"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+        last_recalled_at: r.get("last_recalled_at"),
     }
 }
 
@@ -1074,6 +1271,46 @@ mod tests {
             db.get_chat("c1").await.unwrap().unwrap().title,
             "why is the sky blue"
         );
+    }
+
+    #[tokio::test]
+    async fn memory_facts_round_trip_and_survive_thread_deletion() {
+        let db = fresh().await;
+        db.create_chat("c1", "t0").await.unwrap();
+        let memory = MemoryRow {
+            id: "m1".into(),
+            kind: "fact".into(),
+            title: "Dev setup".into(),
+            content: "Runs Libra on Windows with Ollama.".into(),
+            pinned: true,
+            enabled: true,
+            source_chat_id: "c1".into(),
+            source_message_id: "msg1".into(),
+            embedding: vec![1.0, 0.5, -0.25],
+            embedding_model: "ollama/nomic-embed-text".into(),
+            created_at: "t1".into(),
+            updated_at: "t2".into(),
+            last_recalled_at: String::new(),
+        };
+        db.save_memory(&memory).await.unwrap();
+
+        let got = db.get_memory("m1").await.unwrap().unwrap();
+        assert_eq!(got.embedding, memory.embedding);
+        assert_eq!(got.embedding_model, memory.embedding_model);
+        assert!(got.pinned);
+        assert_eq!(db.enabled_memories().await.unwrap().len(), 1);
+
+        db.touch_memories(&["m1".into()], "t3").await.unwrap();
+        assert_eq!(
+            db.get_memory("m1").await.unwrap().unwrap().last_recalled_at,
+            "t3"
+        );
+
+        db.delete_chat("c1").await.unwrap();
+        let got = db.get_memory("m1").await.unwrap().unwrap();
+        assert_eq!(got.content, memory.content);
+        assert_eq!(got.source_chat_id, "");
+        assert_eq!(got.source_message_id, "");
     }
 
     #[tokio::test]

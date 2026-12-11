@@ -6,10 +6,11 @@ import { SentImages } from "@/components/ImageStrip";
 import { MediaStrip, Widget } from "@/components/Widgets";
 import { CopyIcon, DownloadIcon, Mark } from "@/components/icons";
 import type { FileRef, SearchResult } from "@/lib/api";
+import { postJson } from "@/lib/api";
 import { copyText, download } from "@/lib/clipboard";
 import { answerMarkdown } from "@/lib/cite";
 import { modelLabel, plural, sameQuestionKey, seconds, slug, stamp, toDate } from "@/lib/format";
-import { Turn, hasReferences, isStreaming, mediaOf, relatedOf, researchOf, sourcesOf, statsOf, widgetsOf } from "@/lib/turn";
+import { Turn, hasReferences, isStreaming, mediaOf, memoriesOf, relatedOf, researchOf, sourcesOf, statsOf, widgetsOf } from "@/lib/turn";
 
 function Thinking({ text, live }: { text: string; live: boolean }) {
   const box = useRef<HTMLPreElement>(null);
@@ -89,8 +90,33 @@ function Stages({ turn, count, onStop }: { turn: Turn; count: number; onStop: ()
   );
 }
 
-function Actions({ turn, sources }: { turn: Turn; sources: SearchResult[] }) {
+function Actions({ turn, sources, chatId }: { turn: Turn; sources: SearchResult[]; chatId: string }) {
   const [copied, setCopied] = useState(false);
+  const [remembering, setRemembering] = useState(false);
+  const [title, setTitle] = useState("");
+  const [fact, setFact] = useState("");
+  const [memoryError, setMemoryError] = useState("");
+  const [remembered, setRemembered] = useState(false);
+
+  async function remember() {
+    if (!fact.trim()) return;
+    setMemoryError("");
+    try {
+      await postJson("/api/memories", {
+        kind: "fact",
+        title: title.trim(),
+        content: fact.trim(),
+        source_chat_id: chatId,
+        source_message_id: turn.key,
+      });
+      setRemembered(true);
+      setRemembering(false);
+      setFact("");
+      setTitle("");
+    } catch (e) {
+      setMemoryError((e as Error).message);
+    }
+  }
   return (
     <div className="answer-actions">
       <button
@@ -111,12 +137,46 @@ function Actions({ turn, sources }: { turn: Turn; sources: SearchResult[] }) {
         <DownloadIcon />
         Export .md
       </button>
+      <button
+        className="btn btn--quiet"
+        onClick={() => {
+          const selected = window.getSelection()?.toString().trim() ?? "";
+          if (selected) setFact(selected.slice(0, 500));
+          setRemembering(true);
+        }}
+      >
+        {remembered ? "Remember another" : "Remember"}
+      </button>
+      {remembering && (
+        <div
+          className="remember-pop"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setRemembering(false);
+            if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) remember();
+          }}
+        >
+          <label>
+            Title
+            <input value={title} maxLength={60} onChange={(e) => setTitle(e.target.value)} placeholder="Short label" />
+          </label>
+          <label>
+            Fact
+            <textarea value={fact} maxLength={500} rows={3} onChange={(e) => setFact(e.target.value)} placeholder="Write the exact fact to remember" autoFocus />
+          </label>
+          {memoryError && <p className="remember-pop__error">{memoryError}</p>}
+          <div>
+            <button type="button" className="btn btn--quiet" onClick={() => setRemembering(false)}>Cancel</button>
+            <button type="button" className="btn btn--primary" onClick={remember} disabled={!fact.trim()}>Save memory</button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
 type TurnProps = {
   turn: Turn;
+  chatId: string;
   index: number;
   last: boolean;
   busy: boolean;
@@ -126,14 +186,14 @@ type TurnProps = {
   asked: Set<string>;
   minHeight?: number;
   register: (key: string, el: HTMLElement | null) => void;
-  onCite: (index: number, n: number) => void;
-  onHover: (index: number, n: number | null) => void;
+  onCite: (index: number, n: string) => void;
+  onHover: (index: number, n: string | null) => void;
   onFollowUp: (question: string) => void;
   onStop: () => void;
   onRetry: (index: number) => void;
 };
 
-function TurnView({ turn, index, last, busy, fileNames, fileRefs, asked, minHeight, register, onCite, onHover, onFollowUp, onStop, onRetry }: TurnProps) {
+function TurnView({ turn, chatId, index, last, busy, fileNames, fileRefs, asked, minHeight, register, onCite, onHover, onFollowUp, onStop, onRetry }: TurnProps) {
   const sources = useMemo(() => sourcesOf(turn.blocks), [turn.blocks]);
   const streaming = isStreaming(turn.phase);
   const stats = statsOf(turn);
@@ -142,12 +202,13 @@ function TurnView({ turn, index, last, busy, fileNames, fileRefs, asked, minHeig
   const images = mediaOf(turn.blocks, "images");
   const videos = mediaOf(turn.blocks, "videos");
   const docs = turn.files.length > 0;
+  const memories = memoriesOf(turn.blocks);
   const research = researchOf(turn.blocks);
   const depthName = research.depth === "fast" ? "Fast" : research.depth === "deep" ? "Deep" : research.depth ? "Balance" : "";
   const Question = index === 0 ? "h1" : "h2";
 
-  const cite = useCallback((n: number) => onCite(index, n), [onCite, index]);
-  const hoverCite = useCallback((n: number | null) => onHover(index, n), [onHover, index]);
+  const cite = useCallback((n: string) => onCite(index, n), [onCite, index]);
+  const hoverCite = useCallback((n: string | null) => onHover(index, n), [onHover, index]);
   const ref = useCallback((el: HTMLElement | null) => register(turn.key, el), [register, turn.key]);
 
   const searched =
@@ -192,6 +253,7 @@ function TurnView({ turn, index, last, busy, fileNames, fileRefs, asked, minHeig
             {!streaming && turn.phase !== "error" && (
               <>
                 {!docs && hasReferences(turn.blocks) && <span className="meta">{plural(sources.length, "source")}</span>}
+                {memories.length > 0 && <span className="meta">{plural(memories.length, "memory", "memories")}</span>}
                 {stats.elapsedMs != null && (
                   <span className="meta">
                     {seconds(stats.elapsedMs)}
@@ -209,6 +271,8 @@ function TurnView({ turn, index, last, busy, fileNames, fileRefs, asked, minHeig
                     </span>
                   )
                 )}
+                {stats.memorySkipped === "local_only" && <span className="meta">memory paused — remote model</span>}
+                {stats.memorySkipped === "embedding_unavailable" && memories.length === 0 && <span className="meta">memory unavailable</span>}
                 {turn.phase === "stopped" && <span className="meta">stopped early</span>}
               </>
             )}
@@ -238,7 +302,7 @@ function TurnView({ turn, index, last, busy, fileNames, fileRefs, asked, minHeig
         {videos.length > 0 && <MediaStrip items={videos} kind="videos" />}
 
         {turn.answer && (
-          <Answer text={turn.answer} writing={turn.phase === "write"} turnKey={turn.key} count={sources.length} onCite={cite} onHover={hoverCite} />
+          <Answer text={turn.answer} writing={turn.phase === "write"} turnKey={turn.key} count={sources.length} memoryCount={memories.length} onCite={cite} onHover={hoverCite} />
         )}
 
         {turn.phase === "error" && (
@@ -255,7 +319,7 @@ function TurnView({ turn, index, last, busy, fileNames, fileRefs, asked, minHeig
         )}
         {turn.phase === "done" && !turn.answer && !widgets.length && <p className="callout">No answer came back for this question.</p>}
 
-        {!streaming && turn.answer && <Actions turn={turn} sources={sources} />}
+        {!streaming && turn.answer && <Actions turn={turn} sources={sources} chatId={chatId} />}
       </div>
 
       {last && !streaming && related.length > 0 && (

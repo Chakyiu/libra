@@ -109,6 +109,8 @@ export const FlameIcon = icon(
 );
 export const CodeIcon = icon(<path d="m9 8-5 4 5 4M15 8l5 4-5 4" />, { size: 17, stroke: 1.7 });
 /** A stopwatch: the Automator's schedules. Same 14 px box as the compass beside it. */
+export const BookmarkIcon = icon(<path d="M7 4.5h10v15l-5-3.4-5 3.4v-15Z" />, { size: 14 });
+
 export const TimerIcon = icon(
   <>
     <circle cx="12" cy="13.5" r="7.5" />

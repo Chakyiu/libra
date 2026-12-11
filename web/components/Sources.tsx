@@ -5,9 +5,9 @@ import type { SearchResult } from "@/lib/api";
 import { host, plural, shortDate } from "@/lib/format";
 import { hover, useLit } from "@/lib/lit";
 import { KIND_CLASS, KIND_LABEL, KIND_TAG, SourceKind, kindOf, kindsIn } from "@/lib/sources";
-import { Turn, hasReferences, isStreaming, sourcesOf } from "@/lib/turn";
+import { MemoryItem, Turn, hasReferences, isStreaming, memoriesOf, sourcesOf } from "@/lib/turn";
 
-export type KindFilter = SourceKind | "all";
+export type KindFilter = SourceKind | "all" | "memory";
 export type SheetState = "closed" | "half" | "full";
 
 const SourceCard = memo(function SourceCard({
@@ -57,6 +57,33 @@ const SourceCard = memo(function SourceCard({
   );
 });
 
+function MemoryCard({ memory, turnKey }: { memory: MemoryItem; turnKey: string }) {
+  const key = `${turnKey}:m${memory.n}`;
+  const lit = useLit(key);
+  const href = memory.source_chat_id ? `/?chat=${encodeURIComponent(memory.source_chat_id)}` : "/memory/";
+  return (
+    <a
+      className={`source source--memory${lit ? " is-lit" : ""}`}
+      data-source={key}
+      href={href}
+      onMouseEnter={() => hover(key)}
+      onMouseLeave={() => hover(null)}
+      onFocus={() => hover(key)}
+      onBlur={() => hover(null)}
+    >
+      <div className="source__top">
+        <span className="source__n source__n--memory">M{memory.n}</span>
+        <h3 className="source__title">{memory.title || "Saved fact"}</h3>
+      </div>
+      <p className="source__snip">{memory.content}</p>
+      <div className="source__foot">
+        <span className="tag tag--memory">memory</span>
+        <span className="source__domain">updated {shortDate(memory.updated_at)}</span>
+      </div>
+    </a>
+  );
+}
+
 function Empty({ turn, fileNames }: { turn: Turn; fileNames: Map<string, string> }) {
   if (turn.files.length) {
     const names = turn.files.map((id) => fileNames.get(id)).filter(Boolean);
@@ -91,10 +118,12 @@ type PanelProps = {
 /** Head + list for one turn's sources; the same object sits in the rail and in the narrow-window sheet. */
 export function SourcesPanel({ turn, index, total, kind, onKind, scrollRef, fileNames }: PanelProps) {
   const sources = useMemo(() => sourcesOf(turn.blocks), [turn.blocks]);
+  const memories = useMemo(() => memoriesOf(turn.blocks), [turn.blocks]);
   const kinds = useMemo(() => kindsIn(sources.map((s) => s.url)), [sources]);
   const streaming = isStreaming(turn.phase);
   const retrieving = streaming && !hasReferences(turn.blocks);
-  const shown = sources.map((s, i) => ({ s, n: i + 1 })).filter(({ s }) => kind === "all" || kindOf(s.url) === kind);
+  const shown = kind === "memory" ? [] : sources.map((s, i) => ({ s, n: i + 1 })).filter(({ s }) => kind === "all" || kindOf(s.url) === kind);
+  const shownMemories = kind === "all" || kind === "memory" ? memories : [];
 
   return (
     <>
@@ -113,6 +142,9 @@ export function SourcesPanel({ turn, index, total, kind, onKind, scrollRef, file
             <button type="button" className="chip" aria-pressed={kind === "all"} onClick={() => onKind("all")}>
               All
             </button>
+            {memories.length > 0 && (
+              <button type="button" className="chip" aria-pressed={kind === "memory"} onClick={() => onKind("memory")}>Memory</button>
+            )}
             {kinds.map((k) => (
               <button key={k} type="button" className="chip" aria-pressed={kind === k} onClick={() => onKind(k)}>
                 {KIND_LABEL[k]}
@@ -132,6 +164,12 @@ export function SourcesPanel({ turn, index, total, kind, onKind, scrollRef, file
             </div>
           ))}
         {!retrieving && !sources.length && <Empty turn={turn} fileNames={fileNames} />}
+        {shownMemories.length > 0 && (
+          <section className="rail__section" aria-label="From memory">
+            <p className="rail__section-title">From memory</p>
+            {shownMemories.map((m) => <MemoryCard key={m.id} memory={m} turnKey={turn.key} />)}
+          </section>
+        )}
         {shown.map(({ s, n }) => (
           <SourceCard key={`${turn.key}:${n}`} source={s} n={n} turnKey={turn.key} delay={streaming ? (n - 1) * 90 : undefined} />
         ))}

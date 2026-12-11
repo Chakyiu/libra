@@ -1,6 +1,6 @@
 //! HTTP surface: JSON in, SSE out. One endpoint per frontend feature.
 
-use crate::db::Job;
+use crate::db::{Job, MemoryRow};
 use crate::error::{LibraError, LibraResult};
 use crate::pipeline::{AskRequest, GeoFix};
 use crate::search::types::{SearchKind, SearchQuery};
@@ -51,6 +51,17 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/discover", get(discover))
         .route("/generate/image", post(generate_image))
         .route("/stocks/{symbol}", get(stock_chart))
+        .route(
+            "/memories",
+            get(list_memories)
+                .post(create_memory)
+                .delete(clear_memories),
+        )
+        .route("/memories/reindex", post(reindex_memories))
+        .route(
+            "/memories/{id}",
+            get(get_memory).patch(update_memory).delete(delete_memory),
+        )
         // The Automator's schedules: CRUD, run now, and run history.
         .route("/jobs", get(list_jobs).post(create_job))
         // The AI helper: one sentence in, a saved job out.
@@ -169,6 +180,196 @@ async fn put_settings(
 
 async fn models(State(app): State<Arc<App>>) -> Json<Value> {
     Json(app.settings.get().model_options())
+}
+
+// ----------------------------------------------------------------- memory
+
+#[derive(Deserialize, Default)]
+struct MemoryListQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    status: String,
+}
+
+async fn list_memories(
+    State(app): State<Arc<App>>,
+    Query(q): Query<MemoryListQuery>,
+) -> LibraResult<Json<Value>> {
+    let cfg = app.settings.get();
+    let rows = app
+        .db
+        .list_memories(&q.q, &q.kind, &q.status, &cfg.default_embedding_model)
+        .await?;
+    let unindexed = rows.iter().filter(|m| m.embedding.is_empty()).count();
+    let stale_model = rows
+        .iter()
+        .filter(|m| {
+            !m.embedding.is_empty()
+                && !cfg.default_embedding_model.is_empty()
+                && m.embedding_model != cfg.default_embedding_model
+        })
+        .count();
+    Ok(Json(json!({
+        "memories": rows,
+        "stats": {
+            "total": rows.len(),
+            "unindexed": unindexed,
+            "stale_model": stale_model,
+            "active_embedding_model": cfg.default_embedding_model,
+        }
+    })))
+}
+
+#[derive(Deserialize)]
+struct MemoryCreate {
+    #[serde(default = "fact_kind")]
+    kind: String,
+    #[serde(default)]
+    title: String,
+    content: String,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    source_chat_id: String,
+    #[serde(default)]
+    source_message_id: String,
+}
+
+fn fact_kind() -> String {
+    "fact".into()
+}
+
+async fn create_memory(
+    State(app): State<Arc<App>>,
+    Json(body): Json<MemoryCreate>,
+) -> LibraResult<Json<Value>> {
+    let cfg = app.settings.get();
+    let (title, content) = crate::memory::validate_fact(&body.kind, &body.title, &body.content)?;
+    let (embedding, embedding_model) =
+        crate::memory::embed_memory(&cfg, &app.http, &title, &content).await?;
+    let now = cfg.now();
+    let memory = MemoryRow {
+        id: uuid::Uuid::new_v4().to_string(),
+        kind: "fact".into(),
+        title,
+        content,
+        pinned: body.pinned,
+        enabled: true,
+        source_chat_id: body.source_chat_id,
+        source_message_id: body.source_message_id,
+        embedding,
+        embedding_model,
+        created_at: now.clone(),
+        updated_at: now,
+        last_recalled_at: String::new(),
+    };
+    app.db.save_memory(&memory).await?;
+    Ok(Json(json!(memory)))
+}
+
+#[derive(Deserialize)]
+struct MemoryPatch {
+    title: Option<String>,
+    content: Option<String>,
+    pinned: Option<bool>,
+    enabled: Option<bool>,
+}
+
+async fn update_memory(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Json(patch): Json<MemoryPatch>,
+) -> LibraResult<Json<Value>> {
+    let Some(mut memory) = app.db.get_memory(&id).await? else {
+        return Err(LibraError::NotFound(format!("memory {id}")));
+    };
+    let title = patch.title.unwrap_or(memory.title.clone());
+    let content = patch.content.unwrap_or(memory.content.clone());
+    let (title, content) = crate::memory::validate_fact(&memory.kind, &title, &content)?;
+    let text_changed = title != memory.title || content != memory.content;
+    if text_changed {
+        let cfg = app.settings.get();
+        let (embedding, embedding_model) =
+            crate::memory::embed_memory(&cfg, &app.http, &title, &content).await?;
+        memory.embedding = embedding;
+        memory.embedding_model = embedding_model;
+    }
+    memory.title = title;
+    memory.content = content;
+    if let Some(pinned) = patch.pinned {
+        memory.pinned = pinned;
+    }
+    if let Some(enabled) = patch.enabled {
+        memory.enabled = enabled;
+    }
+    memory.updated_at = app.settings.get().now();
+    app.db.save_memory(&memory).await?;
+    Ok(Json(json!(memory)))
+}
+
+async fn get_memory(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> LibraResult<Json<Value>> {
+    let Some(memory) = app.db.get_memory(&id).await? else {
+        return Err(LibraError::NotFound(format!("memory {id}")));
+    };
+    Ok(Json(json!(memory)))
+}
+
+async fn delete_memory(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> LibraResult<StatusCode> {
+    if !app.db.delete_memory(&id).await? {
+        return Err(LibraError::NotFound(format!("memory {id}")));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn clear_memories(State(app): State<Arc<App>>) -> LibraResult<Json<Value>> {
+    let deleted = app.db.clear_memories().await?;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+async fn reindex_memories(State(app): State<Arc<App>>) -> LibraResult<Json<Value>> {
+    let cfg = app.settings.get();
+    if cfg.default_embedding_model.trim().is_empty() {
+        return Err(LibraError::BadRequest(
+            "pick an embedding model in Settings → Answering before re-indexing memory".into(),
+        ));
+    }
+    if cfg.memory_local_only
+        && crate::memory::remote_blocked(&cfg, &app.http, &cfg.default_embedding_model)
+    {
+        return Err(LibraError::BadRequest(
+            "memory local-only mode is on, but the embedding or answer provider is remote".into(),
+        ));
+    }
+    let rows = app
+        .db
+        .list_memories("", "", "", &cfg.default_embedding_model)
+        .await?;
+    let targets: Vec<MemoryRow> = rows
+        .into_iter()
+        .filter(|m| m.embedding.is_empty() || m.embedding_model != cfg.default_embedding_model)
+        .collect();
+    let total = targets.len();
+    let mut updated = 0usize;
+    for mut memory in targets {
+        let (embedding, model) =
+            crate::memory::embed_memory(&cfg, &app.http, &memory.title, &memory.content).await?;
+        memory.embedding = embedding;
+        memory.embedding_model = model;
+        app.db.save_memory(&memory).await?;
+        updated += 1;
+    }
+    Ok(Json(
+        json!({ "reindexed": updated, "updated": updated, "total": total }),
+    ))
 }
 
 // ------------------------------------------------------------------- chats

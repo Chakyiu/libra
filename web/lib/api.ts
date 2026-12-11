@@ -54,6 +54,26 @@ export type ChatMessage = {
 
 export type ModelOptions = { chat: string[]; embedding: string[] };
 
+export type Memory = {
+  id: string;
+  kind: "fact" | string;
+  title: string;
+  content: string;
+  pinned: boolean;
+  enabled: boolean;
+  source_chat_id: string;
+  source_message_id: string;
+  embedding_model: string;
+  created_at: string;
+  updated_at: string;
+  last_recalled_at: string;
+};
+
+export type MemoryList = {
+  memories: Memory[];
+  stats: { total: number; unindexed: number; stale_model: number; active_embedding_model: string };
+};
+
 export type Health = {
   status: string;
   redis: boolean;
@@ -164,6 +184,20 @@ export async function api<T = any>(path: string, init?: RequestInit): Promise<T>
 export const putJson = <T = any>(path: string, body: unknown) =>
   api<T>(path, {
     method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+export const postJson = <T = any>(path: string, body?: unknown) =>
+  api<T>(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+
+export const patchJson = <T = any>(path: string, body: unknown) =>
+  api<T>(path, {
+    method: "PATCH",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
