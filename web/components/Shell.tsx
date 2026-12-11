@@ -7,30 +7,10 @@ import { InstanceProvider } from "@/components/instance";
 import Unlock from "@/components/Unlock";
 import { ShellContext, focusAsk, isTyping } from "@/components/shell-context";
 import { ThreadsProvider } from "@/components/threads";
+import { linkTarget } from "@/lib/linkTarget";
 import { getPref, setPref } from "@/lib/prefs";
 
 const NARROW = "(max-width: 760px)";
-
-function pathOf(pathname: string) {
-  if (pathname.length > 1 && pathname.endsWith("/")) return pathname.slice(0, -1);
-  return pathname;
-}
-
-/** A same-origin link whose path is a different page. Query-only links stay in the app. */
-function documentUrl(a: HTMLAnchorElement) {
-  if ((a.target && a.target !== "_self") || a.hasAttribute("download")) return "";
-  const raw = a.getAttribute("href");
-  if (!raw || raw.startsWith("#") || raw.startsWith("mailto:") || raw.startsWith("javascript:")) return "";
-  let url: URL;
-  try {
-    url = new URL(raw, window.location.href);
-  } catch {
-    return "";
-  }
-  if (url.origin !== window.location.origin) return "";
-  if (pathOf(url.pathname) === pathOf(window.location.pathname)) return "";
-  return url.pathname + url.search + url.hash;
-}
 
 function Frame({ children }: { children: React.ReactNode }) {
   const router = useRouter();
@@ -66,11 +46,16 @@ function Frame({ children }: { children: React.ReactNode }) {
       if (!(target instanceof Element)) return;
       const a = target.closest("a");
       if (!(a instanceof HTMLAnchorElement)) return;
-      const next = documentUrl(a);
+      if ((a.target && a.target !== "_self") || a.hasAttribute("download")) return;
+      const next = linkTarget(a.getAttribute("href"), window.location.href);
       if (!next) return;
       e.preventDefault();
       e.stopPropagation();
-      window.location.assign(next);
+      if (next.kind === "document") window.location.assign(next.href);
+      else {
+        window.history.pushState(null, "", next.href);
+        closeDrawer();
+      }
     };
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("click", onClick, true);
@@ -78,7 +63,7 @@ function Frame({ children }: { children: React.ReactNode }) {
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("click", onClick, true);
     };
-  }, []);
+  }, [closeDrawer]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
