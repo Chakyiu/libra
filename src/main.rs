@@ -20,6 +20,7 @@ mod settings;
 mod state;
 mod suggestions;
 mod uploads;
+mod video;
 mod widgets;
 
 use crate::config::Config;

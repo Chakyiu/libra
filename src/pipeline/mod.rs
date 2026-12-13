@@ -761,18 +761,54 @@ impl Pipeline {
         let rerank_llm = llm::resolve_chat(&cfg, &self.http, &rerank_model)
             .unwrap_or_else(|_| light_llm.clone());
 
+        let depth = Depth::parse(&req.depth);
+        let mut video_sample = if let Some(video_url) =
+            crate::video::first_supported_url(&req.query)
+        {
+            let note = Block::research(depth.as_str(), 1, 1, &[], "Sampling video frames", "video");
+            blocks.push(note.clone());
+            Self::emit_block(&tx, note);
+            self.checkpoint(&turn, &answer, &blocks, "read", "").await;
+            match cut(&turn.cancel, &tx, crate::video::sample(&video_url)).await {
+                Err(_) => return self.give_up(&turn, &answer, &blocks, &tx).await,
+                Ok(Ok(sample)) => Some(sample),
+                Ok(Err(e)) => {
+                    let msg = format!(
+                        "video frames could not be read: {}",
+                        crate::llm::error_detail(e.as_ref())
+                    );
+                    self.checkpoint(&turn, &answer, &blocks, "error", &msg)
+                        .await;
+                    Self::emit(&tx, Event::Close(Some(msg)));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
         // 1. classify the query
-        let mut cls = match cut(&turn.cancel, &tx, self.classify(&light_llm, &req)).await {
-            Err(_) => return self.give_up(&turn, &answer, &blocks, &tx).await,
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                tracing::warn!("classification failed, assuming web search: {e}");
-                Classification {
-                    r#type: "normal".into(),
-                    need_web_search: true,
-                    needs_image_results: false,
-                    needs_video_results: false,
-                    content_generation: None,
+        let mut cls = if video_sample.is_some() {
+            Classification {
+                r#type: "normal".into(),
+                need_web_search: false,
+                needs_image_results: false,
+                needs_video_results: false,
+                content_generation: None,
+            }
+        } else {
+            match cut(&turn.cancel, &tx, self.classify(&light_llm, &req)).await {
+                Err(_) => return self.give_up(&turn, &answer, &blocks, &tx).await,
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    tracing::warn!("classification failed, assuming web search: {e}");
+                    Classification {
+                        r#type: "normal".into(),
+                        need_web_search: true,
+                        needs_image_results: false,
+                        needs_video_results: false,
+                        content_generation: None,
+                    }
                 }
             }
         };
@@ -780,7 +816,7 @@ impl Pipeline {
         // before widgets and search so the previous text is what gets translated.
         let mut search_query = req.query.clone();
         let mut from_history = false;
-        if !req.message_history.is_empty() {
+        if !req.message_history.is_empty() && video_sample.is_none() {
             if transform_only(&req.query) {
                 from_history = true;
             } else {
@@ -803,7 +839,7 @@ impl Pipeline {
         }
         // "guide me" is the practical version of the question already on the table,
         // not a request to paraphrase the previous reply.
-        if practical_follow_up(&req.query) {
+        if video_sample.is_none() && practical_follow_up(&req.query) {
             from_history = false;
             cls.need_web_search = true;
             if (search_query.trim().is_empty()
@@ -817,7 +853,7 @@ impl Pipeline {
         // "https://… 總結" asks for that page, including on a later turn. The
         // follow-up model otherwise treats 總結 as "rewrite the previous answer"
         // and the link is never opened.
-        if !crate::fetch::user_urls(&[&req.query]).is_empty() {
+        if video_sample.is_none() && !crate::fetch::user_urls(&[&req.query]).is_empty() {
             from_history = false;
             cls.need_web_search = true;
         }
@@ -827,7 +863,10 @@ impl Pipeline {
         // "what's the weather" needs a place even when the widget model forgets to ask.
         // The clock is resolved before classification is sent, so a pure time question
         // can turn search off with the flag the UI reads.
-        let mut here = if req.files.is_empty() && crate::widgets::query_needs_place(&req.query) {
+        let mut here = if req.files.is_empty()
+            && video_sample.is_none()
+            && crate::widgets::query_needs_place(&req.query)
+        {
             match cut(&turn.cancel, &tx, self.locate(&turn.chat_id, &tx, true)).await {
                 Ok(place) => place,
                 Err(_) => return self.give_up(&turn, &answer, &blocks, &tx).await,
@@ -838,7 +877,7 @@ impl Pipeline {
         if self.halt(&turn, &answer, &blocks, &tx).await {
             return;
         }
-        let mut choice = if req.files.is_empty() && !from_history {
+        let mut choice = if req.files.is_empty() && video_sample.is_none() && !from_history {
             match cut(&turn.cancel, &tx, self.choose_widgets(&light_llm, &req)).await {
                 Ok(c) => c,
                 Err(_) => return self.give_up(&turn, &answer, &blocks, &tx).await,
@@ -846,7 +885,7 @@ impl Pipeline {
         } else {
             WidgetChoice::default()
         };
-        if req.files.is_empty() && !from_history {
+        if req.files.is_empty() && video_sample.is_none() && !from_history {
             // "time in Tokyo" is that city, not a request for the browser's location.
             if crate::widgets::clock_place(&req.query).is_some_and(|place| !place.is_empty()) {
                 choice.needs_location = false;
@@ -978,7 +1017,7 @@ impl Pipeline {
                 }
             });
         }
-        let pictures = if req.files.is_empty() {
+        let mut pictures = if req.files.is_empty() {
             Vec::new()
         } else {
             self.uploads
@@ -989,6 +1028,9 @@ impl Pipeline {
                     Vec::new()
                 })
         };
+        if let Some(sample) = video_sample.as_mut() {
+            pictures.append(&mut sample.frames);
+        }
         if self.halt(&turn, &answer, &blocks, &tx).await {
             return;
         }
@@ -997,6 +1039,7 @@ impl Pipeline {
         // model for one, then run web and image search. Uploaded documents stay
         // on the document and do not hit the web.
         let photo_lookup = if document_context.is_none()
+            && video_sample.is_none()
             && !pictures.is_empty()
             && photo_needs_lookup(&cls, &search_query, &req.query)
         {
@@ -1028,7 +1071,6 @@ impl Pipeline {
         let mut news = SearchResponse::default();
         let mut images = SearchResponse::default();
         let mut videos = SearchResponse::default();
-        let depth = Depth::parse(&req.depth);
         let mut search_queries: Vec<String> = Vec::new();
         let mut thinking = String::new();
         let mut mind = Mind {
@@ -1171,7 +1213,7 @@ impl Pipeline {
 
         // Search returns snippets. Read the question's own links and the sources
         // that survived reranking so the answer is written from the page.
-        if !from_history && document_context.is_none() && cfg.read_pages {
+        if !from_history && document_context.is_none() && video_sample.is_none() && cfg.read_pages {
             let user_urls = crate::fetch::user_urls(&[&req.query, &search_query]);
             let budget = page_budget(depth, cfg.fetch_page_limit);
             if !crate::fetch::plan_reads(&user_urls, &candidates, budget).is_empty() {
@@ -1265,7 +1307,9 @@ impl Pipeline {
             && pictures.is_empty()
             && !html_page;
         let system = with_place(
-            with_today(if !pictures.is_empty() && document_context.is_none() {
+            with_today(if video_sample.is_some() {
+                prompts::VIDEO_READ_SYSTEM.to_string()
+            } else if !pictures.is_empty() && document_context.is_none() {
                 if candidates.is_empty() {
                     prompts::IMAGE_READ_SYSTEM.to_string()
                 } else {
@@ -1296,6 +1340,12 @@ impl Pipeline {
             prompts::fill(
                 prompts::DOCUMENT_USER,
                 &[("chunks", chunks), ("query", &req.query)],
+            )
+        } else if let Some(sample) = video_sample.as_ref() {
+            format!(
+                "Video sampling note: {}\n\nUser Question: {}",
+                sample.note(),
+                req.query
             )
         } else if !pictures.is_empty() {
             if candidates.is_empty() {

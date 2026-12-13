@@ -19,8 +19,23 @@ RUN cargo build --release
 # ---------- runtime ----------
 FROM debian:bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl \
+ && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg \
  && rm -rf /var/lib/apt/lists/*
+ARG YT_DLP_VERSION=2026.12.06
+RUN set -eu; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+      amd64) asset=yt-dlp_linux; \
+             sum=babeaad74de6d6457ea026b3934fff8de57e0d65a353d93895957af07c427046 ;; \
+      arm64) asset=yt-dlp_linux_aarch64; \
+             sum=08f4e51c5b8ed97db1a9ee4b0a30d4865472223f8ebb8684dc343f726e2cac31 ;; \
+      *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /usr/local/bin/yt-dlp \
+      "https://github.com/yt-dlp/yt-dlp/releases/download/${YT_DLP_VERSION}/${asset}"; \
+    echo "${sum}  /usr/local/bin/yt-dlp" | sha256sum -c -; \
+    chmod 755 /usr/local/bin/yt-dlp; \
+    /usr/local/bin/yt-dlp --version
 # Obscura is pinned to a release and checked against the sha256 written down here:
 # upstream publishes no checksum file for v0.2.5, so the sums below were taken from
 # the assets themselves. Bump the version and both sums together.

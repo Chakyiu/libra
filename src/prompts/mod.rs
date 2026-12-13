@@ -277,6 +277,15 @@ RULES:
 - Respond in the language of the user's question.
 - The user only sees the reply, not your notes. Once you can see the answer, write it."#;
 
+pub const VIDEO_READ_SYSTEM: &str = r#"You are Libra. The user gave a video link, and the attached images are frames sampled from that video.
+
+RULES:
+- Answer from what is visible across the frames, using their time order.
+- If a detail is not visible in the sampled frames, say so. Do not invent action, text, numbers, or labels.
+- When the sampling note says the video was truncated, answer only for the processed portion and say that the rest was not read.
+- Respond in the language of the user's question.
+- The user only sees the reply, not your notes. Once you can see the answer, write it."#;
+
 pub const IMAGE_LOOKUP_SYSTEM: &str = r#"You write one web search query for an attached image.
 
 The user wants to know something about the image that may not be written on it, such as who a person is or what a place is called.
