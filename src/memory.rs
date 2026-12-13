@@ -127,10 +127,13 @@ fn host_is_local(base_url: &str) -> bool {
     }
 }
 
+pub fn embedding_remote(cfg: &Config, http: &Client) -> bool {
+    cfg.memory_local_only && !model_is_local(cfg, http, &cfg.default_embedding_model)
+}
+
 pub fn remote_blocked(cfg: &Config, http: &Client, answer_model: &str) -> bool {
-    cfg.memory_local_only
-        && (!model_is_local(cfg, http, &cfg.default_embedding_model)
-            || !model_is_local(cfg, http, answer_model))
+    embedding_remote(cfg, http)
+        || (cfg.memory_local_only && !model_is_local(cfg, http, answer_model))
 }
 
 pub async fn embed_memory(
@@ -341,6 +344,42 @@ mod tests {
         assert!(validate_fact("turn", "", "a fact").is_err());
         assert!(validate_fact("fact", &"x".repeat(61), "a fact").is_err());
         assert!(validate_fact("fact", "", &"x".repeat(501)).is_err());
+    }
+
+    fn memory_test_config() -> Config {
+        let mut cfg = Config::defaults(&std::path::PathBuf::from("/tmp/libra-test"));
+        cfg.memory_local_only = true;
+        cfg.providers = vec![
+            crate::config::Provider {
+                id: "embedding".into(),
+                name: "Local embeddings".into(),
+                kind: crate::config::ProviderKind::OpenAiCompatible,
+                base_url: "http://127.0.0.1:1234/v1".into(),
+                api_key: String::new(),
+                models: vec![],
+                embedding_models: vec!["embeddinggemma-300m-qat-GGUF".into()],
+            },
+            crate::config::Provider {
+                id: "openai".into(),
+                name: "OpenAI".into(),
+                kind: crate::config::ProviderKind::OpenAi,
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: String::new(),
+                models: vec!["gpt-4.1-mini".into()],
+                embedding_models: vec![],
+            },
+        ];
+        cfg.default_embedding_model = "embedding/embeddinggemma-300m-qat-GGUF".into();
+        cfg.default_model = "openai/gpt-4.1-mini".into();
+        cfg
+    }
+
+    #[test]
+    fn local_gguf_embedding_is_not_remote_when_answer_is_remote() {
+        let cfg = memory_test_config();
+        let http = Client::new();
+        assert!(!embedding_remote(&cfg, &http));
+        assert!(remote_blocked(&cfg, &http, &cfg.default_model));
     }
 
     #[test]
