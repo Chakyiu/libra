@@ -345,6 +345,9 @@ fn answer_has_number(answer: &str, number: &str) -> bool {
 }
 
 pub fn video_answer_is_grounded(answer: &str, readings: &str) -> bool {
+    if answer.trim().is_empty() {
+        return false;
+    }
     let numbers = visible_numbers(readings);
     if numbers.len() >= 3
         && numbers
