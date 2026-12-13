@@ -24,7 +24,6 @@ pub struct Msg {
 pub struct InlineImage {
     pub mime: String,
     pub data: Vec<u8>,
-    /// Video frames use the low-detail vision mode so a sampled sequence fits the prompt budget.
     pub low_detail: bool,
 }
 
