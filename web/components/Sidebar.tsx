@@ -97,12 +97,13 @@ export default function Sidebar() {
                 : chat.status === "search" || chat.status === "read" || chat.status === "write";
               const meta = answering ? "answering…" : [files, time].filter(Boolean).join(" · ");
               return (
-                <div className="thread-row" key={chat.id}>
+                <div className={`thread-row${chat.id === activeChat ? " is-active" : ""}`} key={chat.id}>
                   <Link className="thread" href={`/?chat=${chat.id}`} aria-current={chat.id === activeChat ? "page" : undefined}>
                     <span>{title}</span>
                     <em>{meta}</em>
                   </Link>
                   <button
+                    type="button"
                     className="btn btn--quiet btn--icon thread__del"
                     onClick={() => onDelete(chat, title)}
                     aria-label={`Delete “${title}”`}

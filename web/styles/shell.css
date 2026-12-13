@@ -72,20 +72,22 @@
   margin: 0;
 }
 
-.thread-row { position: relative; }
-
-.thread {
-  display: block;
-  padding: 8px 8px 9px;
-  border-radius: 3px;
-  text-decoration: none;
+.thread-row {
+  display: flex;
   border-left: 2px solid transparent;
+  border-radius: 3px;
   transition: background 120ms;
 }
-.thread:hover { background: var(--surface); }
-.thread[aria-current='page'] {
-  background: var(--surface);
-  border-left-color: var(--accent);
+.thread-row:hover,
+.thread-row.is-active { background: var(--surface); }
+.thread-row.is-active { border-left-color: var(--accent); }
+
+.thread {
+  flex: 1;
+  min-width: 0;
+  display: block;
+  padding: 8px 8px 9px;
+  text-decoration: none;
 }
 
 .thread span {
@@ -103,7 +105,6 @@
   font-style: normal;
   display: block;
   margin-top: 4px;
-  padding-right: 28px;
   font-family: var(--font-mono);
   font-size: calc(10.5 / 15 * 1rem);
   letter-spacing: 0.02em;
@@ -111,9 +112,9 @@
 }
 
 .thread__del {
-  position: absolute;
-  right: 4px;
-  bottom: 4px;
+  flex: none;
+  align-self: flex-end;
+  margin: 0 4px 4px 0;
   width: 24px;
   height: 24px;
   min-height: 0;
