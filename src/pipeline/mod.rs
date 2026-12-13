@@ -348,7 +348,7 @@ async fn read_video_frames(
             let mut user = msg(
                 "user",
                 format!(
-                    "This is the frame at about second {second} of a video. List the visible character, objects, colors, action, and exactly readable text in at most 30 words. Do not identify the media type, franchise, purpose, or source unless those words are written in the frame."
+                    "This is the frame at about second {second} of a video. Describe the main visible subject and action in one short sentence. Add exact readable text only if clearly legible."
                 ),
             );
             user.images = vec![crate::llm::InlineImage {
