@@ -342,11 +342,9 @@ async fn reindex_memories(State(app): State<Arc<App>>) -> LibraResult<Json<Value
             "pick an embedding model in Settings → Answering before re-indexing memory".into(),
         ));
     }
-    if cfg.memory_local_only
-        && crate::memory::remote_blocked(&cfg, &app.http, &cfg.default_embedding_model)
-    {
+    if crate::memory::embedding_remote(&cfg, &app.http) {
         return Err(LibraError::BadRequest(
-            "memory local-only mode is on, but the embedding or answer provider is remote".into(),
+            "memory local-only mode is on, but the embedding provider is remote".into(),
         ));
     }
     let rows = app
