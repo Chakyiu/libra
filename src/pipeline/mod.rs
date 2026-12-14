@@ -332,6 +332,80 @@ async fn cut<T>(
     }
 }
 
+const VIDEO_READS_AT_ONCE: usize = 4;
+
+async fn read_video_frames(
+    llm: &Llm,
+    sample: &crate::video::VideoSample,
+) -> anyhow::Result<String> {
+    let mut readings: Vec<(u64, String)> = Vec::new();
+    let mut failures: Vec<(u64, String)> = Vec::new();
+    for chunk in sample.frames.chunks(VIDEO_READS_AT_ONCE) {
+        let mut tasks = tokio::task::JoinSet::new();
+        for frame in chunk {
+            let llm = llm.clone();
+            let second = frame.second;
+            let mut user = msg(
+                "user",
+                format!(
+                    "This is the frame at about second {second} of a video. Describe the main visible subject and action in one short sentence. Add exact readable text only if clearly legible."
+                ),
+            );
+            user.images = vec![crate::llm::InlineImage {
+                mime: frame.mime.clone(),
+                data: frame.data.clone(),
+                low_detail: true,
+            }];
+            tasks.spawn(async move {
+                let result = llm
+                    .complete(ChatRequest {
+                        messages: vec![msg("system", prompts::VIDEO_FRAME_SYSTEM), user],
+                        temperature: Some(0.0),
+                        max_tokens: Some(64),
+                        json_mode: false,
+                        no_think: false,
+                    })
+                    .await;
+                (second, result)
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            let (second, result) =
+                joined.map_err(|e| anyhow::anyhow!("video frame reader task failed: {e}"))?;
+            match result {
+                Ok(text) if !text.trim().is_empty() => {
+                    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    readings.push((second, text));
+                }
+                Ok(_) => failures.push((second, "empty frame reading".to_string())),
+                Err(e) => {
+                    let error = e.to_string();
+                    tracing::warn!(second, error = %error, "video frame reading failed");
+                    failures.push((second, error));
+                }
+            }
+        }
+    }
+    if readings.is_empty() {
+        let detail = failures
+            .first()
+            .map(|(_, error)| format!(": {error}"))
+            .unwrap_or_default();
+        return Err(anyhow::anyhow!(
+            "the answer model could not read any video frames{detail}"
+        ));
+    }
+    for (second, _) in &failures {
+        readings.push((*second, "this frame could not be read".to_string()));
+    }
+    readings.sort_by_key(|(second, _)| *second);
+    Ok(readings
+        .into_iter()
+        .map(|(second, text)| format!("second {second}: {text}"))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
 impl Runs {
     fn book(&self) -> std::sync::MutexGuard<'_, RunBook> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
@@ -762,16 +836,38 @@ impl Pipeline {
             .unwrap_or_else(|_| light_llm.clone());
 
         let depth = Depth::parse(&req.depth);
-        let mut video_sample = if let Some(video_url) =
-            crate::video::first_supported_url(&req.query)
-        {
+        let mut video_observations = None;
+        let video_sample = if let Some(video_url) = crate::video::first_supported_url(&req.query) {
             let note = Block::research(depth.as_str(), 1, 1, &[], "Sampling video frames", "video");
             blocks.push(note.clone());
             Self::emit_block(&tx, note);
             self.checkpoint(&turn, &answer, &blocks, "read", "").await;
             match cut(&turn.cancel, &tx, crate::video::sample(&video_url)).await {
                 Err(_) => return self.give_up(&turn, &answer, &blocks, &tx).await,
-                Ok(Ok(sample)) => Some(sample),
+                Ok(Ok(sample)) => {
+                    let reading =
+                        Block::research(depth.as_str(), 1, 1, &[], "Reading video frames", "video");
+                    blocks.push(reading.clone());
+                    Self::emit_block(&tx, reading);
+                    self.checkpoint(&turn, &answer, &blocks, "read", "").await;
+                    match cut(&turn.cancel, &tx, read_video_frames(&answer_llm, &sample)).await {
+                        Err(_) => return self.give_up(&turn, &answer, &blocks, &tx).await,
+                        Ok(Ok(observations)) => {
+                            video_observations = Some(observations);
+                            Some(sample)
+                        }
+                        Ok(Err(e)) => {
+                            let msg = format!(
+                                "video frames could not be interpreted: {}",
+                                crate::llm::error_detail(e.as_ref())
+                            );
+                            self.checkpoint(&turn, &answer, &blocks, "error", &msg)
+                                .await;
+                            Self::emit(&tx, Event::Close(Some(msg)));
+                            return;
+                        }
+                    }
+                }
                 Ok(Err(e)) => {
                     let msg = format!(
                         "video frames could not be read: {}",
@@ -1017,7 +1113,7 @@ impl Pipeline {
                 }
             });
         }
-        let mut pictures: Vec<crate::llm::InlineImage> = if req.files.is_empty() {
+        let pictures: Vec<crate::llm::InlineImage> = if req.files.is_empty() {
             Vec::new()
         } else {
             self.uploads
@@ -1035,18 +1131,6 @@ impl Pipeline {
                 })
                 .collect()
         };
-        if let Some(sample) = video_sample.as_mut() {
-            pictures.extend(
-                sample
-                    .frames
-                    .drain(..)
-                    .map(|(mime, data)| crate::llm::InlineImage {
-                        mime,
-                        data,
-                        low_detail: true,
-                    }),
-            );
-        }
         if self.halt(&turn, &answer, &blocks, &tx).await {
             return;
         }
@@ -1320,6 +1404,7 @@ impl Pipeline {
         let html_page = cls.html_page();
         let long_form = req.mode.trim().eq_ignore_ascii_case("discussion")
             && document_context.is_none()
+            && video_sample.is_none()
             && pictures.is_empty()
             && !html_page;
         let system = with_place(
@@ -1359,8 +1444,11 @@ impl Pipeline {
             )
         } else if let Some(sample) = video_sample.as_ref() {
             format!(
-                "Video sampling note: {}\n\nUser Question: {}",
+                "Video sampling note: {}\n\nFrame-by-frame readings:\n{}\n\nUsing only those frame readings, answer the user question. Repeated visible text and repeated scene patterns are stronger evidence than one-off guesses. Do not identify the media type, franchise, purpose, or source unless those words are visible in the readings.\n\nUser Question: {}",
                 sample.note(),
+                video_observations
+                    .as_deref()
+                    .unwrap_or("No frame readings were produced."),
                 req.query
             )
         } else if !pictures.is_empty() {
@@ -1529,7 +1617,33 @@ impl Pipeline {
                 json_mode: false,
                 no_think: false,
             };
-            if let Err(e) = self
+            if let (Some(sample), Some(observations)) =
+                (video_sample.as_ref(), video_observations.as_deref())
+            {
+                let generated = match cut(&turn.cancel, &tx, answer_llm.complete(request)).await {
+                    Err(_) => return self.give_up(&turn, &answer, &blocks, &tx).await,
+                    Ok(Err(e)) => {
+                        let detail = crate::llm::error_detail(e.as_ref());
+                        if !self.halt(&turn, &answer, &blocks, &tx).await {
+                            self.checkpoint(&turn, &answer, &blocks, "error", &detail)
+                                .await;
+                            Self::emit(&tx, Event::Close(Some(detail)));
+                        }
+                        return;
+                    }
+                    Ok(Ok(text)) => text,
+                };
+                let final_answer = if !sample.downsampled
+                    && !sample.truncated
+                    && crate::video::video_answer_is_grounded(&generated, observations)
+                {
+                    generated
+                } else {
+                    crate::video::grounded_video_answer(sample, observations)
+                };
+                answer.push_str(&final_answer);
+                Self::emit(&tx, Event::AnswerChunk(final_answer));
+            } else if let Err(e) = self
                 .stream_into(
                     &answer_llm,
                     request,
