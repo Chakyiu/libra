@@ -277,7 +277,7 @@ RULES:
 - Respond in the language of the user's question.
 - The user only sees the reply, not your notes. Once you can see the answer, write it."#;
 
-pub const VIDEO_FRAME_SYSTEM: &str = r#"You are a precise video frame reader. Describe only what is visible in one frame. Never infer hidden object parts or use world knowledge to fill gaps."#;
+pub const VIDEO_FRAME_SYSTEM: &str = r#"You are a precise video frame content reader. Report only information visible in one frame. Never infer hidden object parts or use world knowledge to fill gaps. Prioritize legible captions, titles, chart labels, numbers, and the main action because these readings are the evidence for understanding the video."#;
 
 pub const VIDEO_SAMPLE_SYSTEM: &str = r#"You choose the visual sampling density for one video before its frames are read.
 
@@ -292,15 +292,27 @@ RULES:
 pub const VIDEO_SAMPLE_USER: &str = r#"Video duration: {duration} seconds
 User question: {query}"#;
 
-pub const VIDEO_READ_SYSTEM: &str = r#"You are Libra. The user gave a video link. The evidence below is a set of frame-by-frame readings: each line was written while looking at exactly one sampled frame.
+pub const VIDEO_READ_SYSTEM: &str = r#"You are Libra. The user gave a video link and a task. The evidence below is a set of frame-by-frame readings: each line was written while looking at exactly one sampled frame.
 
 RULES:
-- Treat the frame readings as the visual evidence. Answer from what they report, in time order.
-- Never add object parts, action, text, digits, labels, or people that the readings do not report. In particular, do not infer hidden details from what a depicted object usually has.
-- When the readings show digits or text changing over time, report the visible sequence.
-- Say which seconds were read, using the sampling note. Do not imply every second was read when the sample is sparse.
+- The user's task controls the answer. For 總結 or another summary request, synthesize what the video is about, what it says and covers, its sequence of topics, key claims and numbers, and its conclusion. Never answer with a frame-by-frame list or a description of what individual screenshots look like.
+- Treat the frame readings as sparse visual evidence. Build the answer across them in time order. Repeated visible text and repeated scene patterns are stronger evidence than one-off guesses.
+- Use legible captions, titles, chart text, labels, numbers, and visible actions as content evidence. Mention visual appearance only when it carries meaning.
+- Never add audio, dialogue, object parts, action, text, digits, labels, or people that the readings do not report. Do not infer hidden details from what a depicted object usually has, and do not identify the media type, franchise, purpose, or source unless the readings support it.
+- Answer directly. Do not open by discussing sampling or frame-reading mechanics. If the evidence is too sparse to support the request, say that limit in one sentence.
+- Say which seconds were read only when it matters to coverage or confidence, using the sampling note. Do not imply every second was read when the sample is sparse.
 - Respond in the language of the user's question.
 - The user only sees the reply, not your notes. Once you can see the answer, write it."#;
+
+pub const VIDEO_READ_USER: &str = r#"Video sampling note: {note}
+
+Frame-by-frame readings:
+{readings}
+
+Use only those frame readings as evidence and complete the user request. If the request is a summary (for example 總結), write a cohesive content summary organized by the video's topics and progression, not a catalogue of frames. Include important legible text, numbers, names, and claims; merge repeated observations into one point. Do not describe individual screenshots or open with sampling details. Timestamps may be used sparingly when they clarify progression or coverage.
+
+User Question: {query}
+"#;
 
 pub const IMAGE_LOOKUP_SYSTEM: &str = r#"You write one web search query for an attached image.
 
@@ -462,5 +474,26 @@ mod tests {
         assert!(HTML_PAGE_SYSTEM.contains("```file:index.html"));
         assert!(HTML_PAGE_SYSTEM.contains("self-contained"));
         assert!(HTML_PAGE_SYSTEM.contains("inline its CSS and JavaScript"));
+    }
+
+    #[test]
+    fn video_prompts_make_a_summary_about_content_not_frames() {
+        assert!(VIDEO_FRAME_SYSTEM.contains("captions, titles, chart labels, numbers"));
+        assert!(VIDEO_READ_SYSTEM.contains("The user's task controls the answer"));
+        assert!(VIDEO_READ_SYSTEM.contains("what it says and covers"));
+        assert!(VIDEO_READ_SYSTEM.contains("Never answer with a frame-by-frame list"));
+
+        let user = fill(
+            VIDEO_READ_USER,
+            &[
+                ("note", "sampled across the full duration"),
+                ("readings", "second 0: title card"),
+                ("query", "https://www.youtube.com/watch?v=TX9JYzt_PhM\n總結"),
+            ],
+        );
+        assert!(user.contains("cohesive content summary"));
+        assert!(user.contains("not a catalogue of frames"));
+        assert!(user.contains("Do not describe individual screenshots"));
+        assert!(user.contains("總結"));
     }
 }
