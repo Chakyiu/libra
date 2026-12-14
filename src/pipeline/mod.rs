@@ -1480,7 +1480,11 @@ impl Pipeline {
                 history.push(m.clone());
             }
         }
-        let temperature = Some(cfg.default_temperature);
+        let temperature = Some(if video_sample.is_some() {
+            0.0
+        } else {
+            cfg.default_temperature
+        });
 
         if self.halt(&turn, &answer, &blocks, &tx).await {
             return;
