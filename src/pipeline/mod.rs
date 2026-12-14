@@ -376,7 +376,7 @@ async fn read_video_frames(
             let mut user = msg(
                 "user",
                 format!(
-                    "This is the frame at about second {second} of a video. Describe the main visible subject and action in one short sentence. Add exact readable text only if clearly legible."
+                    "This is the frame at about second {second} of a video. Extract the information this frame contributes to understanding the video in one compact sentence. Include exact legible captions, titles, chart labels, numbers, and the main visible subject or action. Prioritize readable content over appearance."
                 ),
             );
             user.images = vec![crate::llm::InlineImage {
@@ -1477,13 +1477,18 @@ impl Pipeline {
                 &[("chunks", chunks), ("query", &req.query)],
             )
         } else if let Some(sample) = video_sample.as_ref() {
-            format!(
-                "Video sampling note: {}\n\nFrame-by-frame readings:\n{}\n\nUsing only those frame readings, answer the user question. Repeated visible text and repeated scene patterns are stronger evidence than one-off guesses. Do not identify the media type, franchise, purpose, or source unless those words are visible in the readings.\n\nUser Question: {}",
-                sample.note(),
-                video_observations
-                    .as_deref()
-                    .unwrap_or("No frame readings were produced."),
-                req.query
+            prompts::fill(
+                prompts::VIDEO_READ_USER,
+                &[
+                    ("note", &sample.note()),
+                    (
+                        "readings",
+                        video_observations
+                            .as_deref()
+                            .unwrap_or("No frame readings were produced."),
+                    ),
+                    ("query", &req.query),
+                ],
             )
         } else if !pictures.is_empty() {
             if candidates.is_empty() {
