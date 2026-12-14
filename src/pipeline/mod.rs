@@ -334,6 +334,34 @@ async fn cut<T>(
 
 const VIDEO_READS_AT_ONCE: usize = 4;
 
+async fn choose_video_frame_count(llm: &Llm, query: &str, duration_secs: u64) -> usize {
+    let duration = duration_secs.to_string();
+    let user = prompts::fill(
+        prompts::VIDEO_SAMPLE_USER,
+        &[("duration", &duration), ("query", query)],
+    );
+    let Ok(value) = llm
+        .json_call(prompts::VIDEO_SAMPLE_SYSTEM, &user, Some(1024))
+        .await
+    else {
+        return crate::video::DEFAULT_CAPTURE_FRAMES;
+    };
+    value["frame_count"]
+        .as_u64()
+        .map(crate::video::capture_frame_count)
+        .unwrap_or(crate::video::DEFAULT_CAPTURE_FRAMES)
+}
+
+async fn sample_video(
+    llm: &Llm,
+    video_url: &str,
+    query: &str,
+) -> anyhow::Result<crate::video::VideoSample> {
+    let duration_secs = crate::video::duration(video_url).await?;
+    let frame_count = choose_video_frame_count(llm, query, duration_secs).await;
+    crate::video::sample(video_url, frame_count, duration_secs).await
+}
+
 async fn read_video_frames(
     llm: &Llm,
     sample: &crate::video::VideoSample,
@@ -842,7 +870,13 @@ impl Pipeline {
             blocks.push(note.clone());
             Self::emit_block(&tx, note);
             self.checkpoint(&turn, &answer, &blocks, "read", "").await;
-            match cut(&turn.cancel, &tx, crate::video::sample(&video_url)).await {
+            match cut(
+                &turn.cancel,
+                &tx,
+                sample_video(&light_llm, &video_url, &req.query),
+            )
+            .await
+            {
                 Err(_) => return self.give_up(&turn, &answer, &blocks, &tx).await,
                 Ok(Ok(sample)) => {
                     let reading =
@@ -1637,14 +1671,12 @@ impl Pipeline {
                     }
                     Ok(Ok(text)) => text,
                 };
-                let final_answer = if !sample.downsampled
-                    && !sample.truncated
-                    && crate::video::video_answer_is_grounded(&generated, observations)
-                {
-                    generated
-                } else {
-                    crate::video::grounded_video_answer(sample, observations)
-                };
+                let final_answer =
+                    if crate::video::video_answer_is_grounded(&generated, observations) {
+                        generated
+                    } else {
+                        crate::video::grounded_video_answer(sample, observations)
+                    };
                 answer.push_str(&final_answer);
                 Self::emit(&tx, Event::AnswerChunk(final_answer));
             } else if let Err(e) = self

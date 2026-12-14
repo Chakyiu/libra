@@ -6,11 +6,12 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use url::Url;
 
-pub const MAX_FRAMES: usize = 120;
-pub const MAX_READ_FRAMES: usize = 40;
+pub const MIN_CAPTURE_FRAMES: usize = 1;
+pub const MAX_CAPTURE_FRAMES: usize = 120;
+pub const DEFAULT_CAPTURE_FRAMES: usize = 40;
 const FRAME_WIDTH: u32 = 640;
 const YT_DLP_TIMEOUT: Duration = Duration::from_secs(45);
-const FFMPEG_TIMEOUT: Duration = Duration::from_secs(120);
+const FFMPEG_TIMEOUT_MARGIN: Duration = Duration::from_secs(120);
 const FORMAT_SELECTOR: &str = "bestvideo[width<=640][ext=mp4]/best[width<=640][ext=mp4]/bestvideo[width<=640]/best[width<=640]/worstvideo[ext=mp4]/worst[ext=mp4]/worstvideo/worst";
 
 #[derive(Debug, Clone)]
@@ -22,12 +23,10 @@ pub struct VideoFrame {
 
 #[derive(Debug)]
 pub struct VideoSample {
-    pub duration_secs: Option<u64>,
+    pub duration_secs: u64,
     pub frame_count: usize,
-    pub source_frame_count: usize,
+    pub timeout_secs: u64,
     pub frames: Vec<VideoFrame>,
-    pub truncated: bool,
-    pub downsampled: bool,
 }
 
 impl VideoSample {
@@ -38,27 +37,10 @@ impl VideoSample {
             .map(|frame| frame.second.to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        let mut out = if self.downsampled {
-            format!(
-                "The video was sampled at one frame per second from the start, producing {} candidate frames. To stay within the {MAX_READ_FRAMES}-frame reading budget, {} frames were selected at seconds {}.",
-                self.source_frame_count, self.frame_count, seconds
-            )
-        } else {
-            format!(
-                "The video was sampled at one frame per second from the start. All {} sampled frames were read at seconds {}.",
-                self.frame_count, seconds
-            )
-        };
-        if let Some(duration) = self.duration_secs {
-            out.push_str(&format!(" The video duration is about {duration} seconds."));
-        }
-        if self.truncated {
-            out.push_str(&format!(
-                " Only the first {} seconds were sampled; later video was truncated by the {MAX_FRAMES}-frame capture cap.",
-                self.source_frame_count
-            ));
-        }
-        out
+        format!(
+            "The video was sampled at {} evenly spaced positions across its full duration. Frames were read at seconds {}. The video duration is about {} seconds, and the extraction timeout was {} seconds, longer than the video duration.",
+            self.frame_count, seconds, self.duration_secs, self.timeout_secs
+        )
     }
 }
 
@@ -86,39 +68,47 @@ pub fn is_supported_video_url(raw: &str) -> bool {
         || host.ends_with(".b23.tv")
 }
 
-pub async fn sample(url: &str) -> anyhow::Result<VideoSample> {
-    let duration_secs = metadata(url).await.unwrap_or_default();
+pub fn capture_frame_count(requested: u64) -> usize {
+    requested.clamp(MIN_CAPTURE_FRAMES as u64, MAX_CAPTURE_FRAMES as u64) as usize
+}
+
+pub async fn duration(url: &str) -> anyhow::Result<u64> {
+    metadata(url)
+        .await?
+        .filter(|duration| *duration > 0)
+        .context("yt-dlp did not report a positive video duration")
+}
+
+pub async fn sample(
+    url: &str,
+    requested_frame_count: usize,
+    duration_secs: u64,
+) -> anyhow::Result<VideoSample> {
+    let frame_count = capture_frame_count(requested_frame_count as u64);
+    let timeout = ffmpeg_timeout(duration_secs);
     let mut last_error = None;
-    let mut raw_frames = None;
+    let mut frames = None;
     for _ in 0..5 {
-        match extract_frames(url).await {
-            Ok(frames) if !frames.is_empty() => {
-                raw_frames = Some(frames);
+        match extract_frames(url, frame_count, duration_secs, timeout).await {
+            Ok(found) if !found.is_empty() => {
+                frames = Some(found);
                 break;
             }
             Ok(_) => last_error = Some(anyhow::anyhow!("ffmpeg produced no frames for {url}")),
             Err(e) => last_error = Some(e),
         }
     }
-    let Some(raw_frames) = raw_frames else {
+    let Some(frames) = frames else {
         return Err(
             last_error.unwrap_or_else(|| anyhow::anyhow!("ffmpeg produced no frames for {url}"))
         );
     };
-    let source_frame_count = raw_frames.len();
-    let frames = select_frames(raw_frames);
-    let downsampled = frames.len() != source_frame_count;
-    let truncated = duration_secs
-        .map(|duration| source_frame_count >= MAX_FRAMES && duration > MAX_FRAMES as u64)
-        .unwrap_or(source_frame_count >= MAX_FRAMES);
     let frame_count = frames.len();
     Ok(VideoSample {
         duration_secs,
         frame_count,
-        source_frame_count,
+        timeout_secs: timeout.as_secs(),
         frames,
-        truncated,
-        downsampled,
     })
 }
 
@@ -140,13 +130,25 @@ async fn metadata(url: &str) -> anyhow::Result<Option<u64>> {
     Ok(duration.map(|d| d.max(0.0).round() as u64))
 }
 
-async fn extract_frames(page_url: &str) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+async fn extract_frames(
+    page_url: &str,
+    frame_count: usize,
+    duration_secs: u64,
+    timeout: Duration,
+) -> anyhow::Result<Vec<VideoFrame>> {
     let dir = FrameDir::new()?;
     let pattern = dir.path.join("frame-%03d.jpg");
     let pattern = pattern.to_string_lossy().replace('\\', "/");
     match tokio::time::timeout(
-        FFMPEG_TIMEOUT,
-        pipe_frames(page_url, &pattern, "yt-dlp", "ffmpeg"),
+        timeout,
+        pipe_frames(
+            page_url,
+            &pattern,
+            "yt-dlp",
+            "ffmpeg",
+            frame_count,
+            duration_secs,
+        ),
     )
     .await
     {
@@ -159,8 +161,12 @@ async fn extract_frames(page_url: &str) -> anyhow::Result<Vec<(String, Vec<u8>)>
         .collect::<Vec<_>>();
     files.sort();
     let mut frames = Vec::new();
-    for path in files.into_iter().take(MAX_FRAMES) {
-        frames.push(("image/jpeg".to_string(), std::fs::read(path)?));
+    for (index, path) in files.into_iter().take(frame_count).enumerate() {
+        frames.push(VideoFrame {
+            mime: "image/jpeg".to_string(),
+            data: std::fs::read(path)?,
+            second: frame_second(index, frame_count, duration_secs),
+        });
     }
     Ok(frames)
 }
@@ -187,6 +193,8 @@ async fn pipe_frames(
     pattern: &str,
     yt_dlp: &str,
     ffmpeg: &str,
+    frame_count: usize,
+    duration_secs: u64,
 ) -> anyhow::Result<()> {
     let mut download_command = Command::new(yt_dlp);
     download_command
@@ -211,7 +219,7 @@ async fn pipe_frames(
 
     let mut converter_command = Command::new(ffmpeg);
     converter_command
-        .args(ffmpeg_args(pattern))
+        .args(ffmpeg_args(pattern, frame_count, duration_secs))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -278,36 +286,16 @@ fn process_error(output: &[u8]) -> String {
     }
 }
 
-fn select_frames(frames: Vec<(String, Vec<u8>)>) -> Vec<VideoFrame> {
-    let len = frames.len();
-    if len <= MAX_READ_FRAMES {
-        return frames
-            .into_iter()
-            .enumerate()
-            .map(|(index, (mime, data))| VideoFrame {
-                mime,
-                data,
-                second: index as u64,
-            })
-            .collect();
+fn frame_second(index: usize, frame_count: usize, duration_secs: u64) -> u64 {
+    if frame_count <= 1 {
+        return 0;
     }
-    let last = len - 1;
-    let intervals = MAX_READ_FRAMES - 1;
-    (0..MAX_READ_FRAMES)
-        .map(|pick| {
-            let index = if pick == intervals {
-                last
-            } else {
-                (pick * last + intervals / 2) / intervals
-            };
-            let (mime, data) = frames[index].clone();
-            VideoFrame {
-                mime,
-                data,
-                second: index as u64,
-            }
-        })
-        .collect()
+    let count = frame_count as u128;
+    ((index as u128 * duration_secs as u128 + count / 2) / count) as u64
+}
+
+fn ffmpeg_timeout(duration_secs: u64) -> Duration {
+    Duration::from_secs(duration_secs.saturating_add(FFMPEG_TIMEOUT_MARGIN.as_secs()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -497,18 +485,6 @@ pub fn grounded_video_answer(sample: &VideoSample, readings: &str) -> String {
         "I read {} video frames at seconds {}.",
         sample.frame_count, seconds
     );
-    if sample.downsampled {
-        out.push_str(&format!(
-            " {} one-second candidate frames were downsampled to {} evenly spaced readings.",
-            sample.source_frame_count, sample.frame_count
-        ));
-    }
-    if sample.truncated {
-        out.push_str(&format!(
-            " Only the first {} seconds were captured; later video was not read.",
-            sample.source_frame_count
-        ));
-    }
 
     let numbers = visible_numbers(readings);
     if numbers.len() >= 2 {
@@ -554,7 +530,8 @@ pub fn grounded_video_answer(sample: &VideoSample, readings: &str) -> String {
     out
 }
 
-fn ffmpeg_args(pattern: &str) -> Vec<String> {
+fn ffmpeg_args(pattern: &str, frame_count: usize, duration_secs: u64) -> Vec<String> {
+    let fps = frame_count.max(1) as f64 / duration_secs.max(1) as f64;
     vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
@@ -562,9 +539,9 @@ fn ffmpeg_args(pattern: &str) -> Vec<String> {
         "-i".to_string(),
         "pipe:0".to_string(),
         "-vf".to_string(),
-        format!("fps=1,scale={FRAME_WIDTH}:-2"),
+        format!("fps={fps:.8},scale={FRAME_WIDTH}:-2"),
         "-frames:v".to_string(),
-        MAX_FRAMES.to_string(),
+        frame_count.to_string(),
         "-q:v".to_string(),
         "5".to_string(),
         pattern.to_string(),
@@ -651,16 +628,17 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_command_samples_one_frame_per_second_up_to_the_cap() {
-        let args = ffmpeg_args("out-%03d.jpg");
+    fn ffmpeg_command_spaces_the_chosen_frames_across_the_video() {
+        let args = ffmpeg_args("out-%03d.jpg", 40, 240);
         let joined = args.join(" ");
-        assert!(joined.contains("fps=1"));
-        assert!(joined.contains(format!("-frames:v {MAX_FRAMES}").as_str()));
+        assert!(joined.contains("fps=0.16666667"));
+        assert!(joined.contains("-frames:v 40"));
+        assert!(!joined.contains("-frames:v 120"));
     }
 
     #[test]
     fn ffmpeg_reads_media_from_stdin_not_a_signed_remote_url() {
-        let args = ffmpeg_args("out-%03d.jpg");
+        let args = ffmpeg_args("out-%03d.jpg", 40, 240);
         let input = args
             .windows(2)
             .find(|pair| pair[0] == "-i")
@@ -721,6 +699,8 @@ mod tests {
                 &pattern,
                 yt_dlp.to_str().unwrap(),
                 ffmpeg.to_str().unwrap(),
+                1,
+                1,
             ),
         )
         .await
@@ -737,36 +717,59 @@ mod tests {
     }
 
     #[test]
-    fn long_samples_are_evenly_downsampled_to_the_reading_budget() {
-        let raw = (0..63)
-            .map(|_| ("image/jpeg".to_string(), vec![1]))
-            .collect::<Vec<_>>();
-        let picked = select_frames(raw);
-        assert_eq!(picked.len(), MAX_READ_FRAMES);
-        assert_eq!(picked.first().unwrap().second, 0);
-        assert_eq!(picked.last().unwrap().second, 62);
-        assert!(
-            picked
-                .windows(2)
-                .all(|pair| pair[0].second < pair[1].second)
-        );
+    fn frame_positions_cover_the_full_video_duration() {
+        assert_eq!(frame_second(0, 40, 240), 0);
+        assert!(frame_second(21, 40, 240) > 120);
+        assert_eq!(frame_second(39, 40, 240), 234);
     }
 
     #[test]
-    fn the_sample_note_states_seconds_and_truncation() {
+    fn capture_frame_count_is_model_bounded_not_time_bounded() {
+        assert_eq!(capture_frame_count(0), MIN_CAPTURE_FRAMES);
+        assert_eq!(capture_frame_count(40), 40);
+        assert_eq!(capture_frame_count(500), MAX_CAPTURE_FRAMES);
+    }
+
+    #[test]
+    fn ffmpeg_timeout_is_longer_than_the_video_duration() {
+        assert!(ffmpeg_timeout(240) > Duration::from_secs(240));
+        assert_eq!(ffmpeg_timeout(240), Duration::from_secs(360));
+    }
+
+    #[tokio::test]
+    #[ignore = "hits YouTube and needs yt-dlp and ffmpeg on PATH"]
+    async fn youtube_sample_reads_frames_after_second_120() {
+        let url = "https://www.youtube.com/watch?v=TX9JYzt_PhM";
+        let duration = duration(url).await.unwrap();
+        assert!(duration > 120, "test video is only {duration} seconds");
+        let sample = sample(url, DEFAULT_CAPTURE_FRAMES, duration).await.unwrap();
+        let seconds = sample
+            .frames
+            .iter()
+            .map(|frame| frame.second.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "duration_secs={} frame_count={} timeout_secs={} seconds={}",
+            sample.duration_secs, sample.frame_count, sample.timeout_secs, seconds
+        );
+        assert!(sample.frames.iter().any(|frame| frame.second > 120));
+        assert!(sample.timeout_secs > sample.duration_secs);
+    }
+
+    #[test]
+    fn the_sample_note_states_full_coverage_and_timeout() {
         let sample = VideoSample {
-            duration_secs: Some(600),
-            frame_count: MAX_READ_FRAMES,
-            source_frame_count: MAX_FRAMES,
-            frames: (0..MAX_READ_FRAMES).map(|i| frame(i as u64)).collect(),
-            truncated: true,
-            downsampled: true,
+            duration_secs: 240,
+            frame_count: 40,
+            timeout_secs: 360,
+            frames: (0..40).map(|i| frame(i as u64)).collect(),
         };
         let note = sample.note();
-        assert!(note.contains("one frame per second"));
+        assert!(note.contains("evenly spaced positions across its full duration"));
         assert!(note.contains("seconds 0, 1, 2"));
-        assert!(note.contains("truncated"));
-        assert!(note.contains("120-frame capture cap"));
+        assert!(note.contains("duration is about 240 seconds"));
+        assert!(note.contains("timeout was 360 seconds"));
     }
 
     #[test]
@@ -807,12 +810,10 @@ mod tests {
     #[test]
     fn the_grounded_fallback_reports_sequence_labels_and_seconds() {
         let sample = VideoSample {
-            duration_secs: Some(6),
+            duration_secs: 6,
             frame_count: 5,
-            source_frame_count: 5,
+            timeout_secs: 126,
             frames: (0..5).map(frame).collect(),
-            truncated: false,
-            downsampled: false,
         };
         let readings = "second 0: A red alarm clock with number 5.\nsecond 1: A red alarm clock with number 4.\nsecond 2: A red alarm clock with number 3.\nsecond 3: A red alarm clock with number 2.\nsecond 4: A red alarm clock with number 1.";
         let answer = grounded_video_answer(&sample, readings);
