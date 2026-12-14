@@ -1017,7 +1017,7 @@ impl Pipeline {
                 }
             });
         }
-        let mut pictures = if req.files.is_empty() {
+        let mut pictures: Vec<crate::llm::InlineImage> = if req.files.is_empty() {
             Vec::new()
         } else {
             self.uploads
@@ -1027,9 +1027,25 @@ impl Pipeline {
                     tracing::warn!("could not load attached images: {e}");
                     Vec::new()
                 })
+                .into_iter()
+                .map(|(mime, data)| crate::llm::InlineImage {
+                    mime,
+                    data,
+                    low_detail: false,
+                })
+                .collect()
         };
         if let Some(sample) = video_sample.as_mut() {
-            pictures.append(&mut sample.frames);
+            pictures.extend(
+                sample
+                    .frames
+                    .drain(..)
+                    .map(|(mime, data)| crate::llm::InlineImage {
+                        mime,
+                        data,
+                        low_detail: true,
+                    }),
+            );
         }
         if self.halt(&turn, &answer, &blocks, &tx).await {
             return;
@@ -1502,10 +1518,7 @@ impl Pipeline {
         } else {
             // 8b. the short answer: one generation over the whole reference list.
             let mut ask = msg("user", &user_prompt);
-            ask.images = pictures
-                .into_iter()
-                .map(|(mime, data)| crate::llm::InlineImage { mime, data })
-                .collect();
+            ask.images = pictures;
             let request = ChatRequest {
                 messages: std::iter::once(msg("system", &system))
                     .chain(history)
@@ -2051,19 +2064,13 @@ impl Pipeline {
         &self,
         llm: &Llm,
         question: &str,
-        pictures: &[(String, Vec<u8>)],
+        pictures: &[crate::llm::InlineImage],
     ) -> Option<String> {
         let mut user = msg(
             "user",
             prompts::fill(prompts::IMAGE_LOOKUP_USER, &[("query", question)]),
         );
-        user.images = pictures
-            .iter()
-            .map(|(mime, data)| crate::llm::InlineImage {
-                mime: mime.clone(),
-                data: data.clone(),
-            })
-            .collect();
+        user.images = pictures.to_vec();
         let raw = llm
             .complete(ChatRequest {
                 messages: vec![msg("system", prompts::IMAGE_LOOKUP_SYSTEM), user],
