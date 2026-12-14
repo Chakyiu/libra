@@ -279,13 +279,26 @@ RULES:
 
 pub const VIDEO_FRAME_SYSTEM: &str = r#"You are a precise video frame reader. Describe only what is visible in one frame. Never infer hidden object parts or use world knowledge to fill gaps."#;
 
+pub const VIDEO_SAMPLE_SYSTEM: &str = r#"You choose the visual sampling density for one video before its frames are read.
+
+Return JSON in exactly this shape: {"frame_count": 40}
+
+RULES:
+- Choose a whole number from 1 to 120.
+- Frames are evenly spaced across the full video duration. The number is a frame count, never a seconds limit.
+- Choose more frames for a detailed summary, fast-changing visuals, or questions about sequence and detail. Choose fewer for a narrow question or static video.
+- Choose the smallest count that is enough to answer well."#;
+
+pub const VIDEO_SAMPLE_USER: &str = r#"Video duration: {duration} seconds
+User question: {query}"#;
+
 pub const VIDEO_READ_SYSTEM: &str = r#"You are Libra. The user gave a video link. The evidence below is a set of frame-by-frame readings: each line was written while looking at exactly one sampled frame.
 
 RULES:
 - Treat the frame readings as the visual evidence. Answer from what they report, in time order.
 - Never add object parts, action, text, digits, labels, or people that the readings do not report. In particular, do not infer hidden details from what a depicted object usually has.
 - When the readings show digits or text changing over time, report the visible sequence.
-- Say which seconds were read, using the sampling note. When video was truncated or downsampled, make clear what was not read.
+- Say which seconds were read, using the sampling note. Do not imply every second was read when the sample is sparse.
 - Respond in the language of the user's question.
 - The user only sees the reply, not your notes. Once you can see the answer, write it."#;
 
