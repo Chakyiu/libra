@@ -1,6 +1,8 @@
 use anyhow::{Context, bail};
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use url::Url;
 
@@ -10,7 +12,6 @@ const FRAME_WIDTH: u32 = 640;
 const YT_DLP_TIMEOUT: Duration = Duration::from_secs(45);
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(120);
 const FORMAT_SELECTOR: &str = "bestvideo[width<=640][ext=mp4]/best[width<=640][ext=mp4]/bestvideo[width<=640]/best[width<=640]/worstvideo[ext=mp4]/worst[ext=mp4]/worstvideo/worst";
-const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone)]
 pub struct VideoFrame {
@@ -90,15 +91,12 @@ pub async fn sample(url: &str) -> anyhow::Result<VideoSample> {
     let mut last_error = None;
     let mut raw_frames = None;
     for _ in 0..5 {
-        match stream_url(url).await {
-            Ok(stream) => match extract_frames(url, &stream).await {
-                Ok(frames) if !frames.is_empty() => {
-                    raw_frames = Some(frames);
-                    break;
-                }
-                Ok(_) => last_error = Some(anyhow::anyhow!("ffmpeg produced no frames for {url}")),
-                Err(e) => last_error = Some(e),
-            },
+        match extract_frames(url).await {
+            Ok(frames) if !frames.is_empty() => {
+                raw_frames = Some(frames);
+                break;
+            }
+            Ok(_) => last_error = Some(anyhow::anyhow!("ffmpeg produced no frames for {url}")),
             Err(e) => last_error = Some(e),
         }
     }
@@ -142,39 +140,18 @@ async fn metadata(url: &str) -> anyhow::Result<Option<u64>> {
     Ok(duration.map(|d| d.max(0.0).round() as u64))
 }
 
-async fn stream_url(url: &str) -> anyhow::Result<String> {
-    let output = run(
-        Command::new("yt-dlp").args([
-            "--no-playlist",
-            "--no-progress",
-            "-f",
-            FORMAT_SELECTOR,
-            "-g",
-            "--",
-            url,
-        ]),
-        YT_DLP_TIMEOUT,
-        "yt-dlp",
-    )
-    .await?;
-    output
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("http://") || line.starts_with("https://"))
-        .map(str::to_string)
-        .context("yt-dlp did not return a video stream URL")
-}
-
-async fn extract_frames(page_url: &str, stream: &str) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+async fn extract_frames(page_url: &str) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
     let dir = FrameDir::new()?;
     let pattern = dir.path.join("frame-%03d.jpg");
     let pattern = pattern.to_string_lossy().replace('\\', "/");
-    let args = ffmpeg_args(stream, &pattern, referer(page_url));
-    let mut command = Command::new("ffmpeg");
-    command.args(args);
-    let output = run(&mut command, FFMPEG_TIMEOUT, "ffmpeg").await?;
-    if !output.trim().is_empty() {
-        tracing::debug!(output = %output.trim(), "ffmpeg frame extraction");
+    match tokio::time::timeout(
+        FFMPEG_TIMEOUT,
+        pipe_frames(page_url, &pattern, "yt-dlp", "ffmpeg"),
+    )
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) => bail!("ffmpeg timed out while reading the video"),
     }
     let mut files = std::fs::read_dir(&dir.path)?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
@@ -186,6 +163,119 @@ async fn extract_frames(page_url: &str, stream: &str) -> anyhow::Result<Vec<(Str
         frames.push(("image/jpeg".to_string(), std::fs::read(path)?));
     }
     Ok(frames)
+}
+
+fn download_args(url: &str) -> Vec<String> {
+    [
+        "--no-playlist",
+        "--no-progress",
+        "--quiet",
+        "-f",
+        FORMAT_SELECTOR,
+        "-o",
+        "-",
+        "--",
+        url,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+async fn pipe_frames(
+    page_url: &str,
+    pattern: &str,
+    yt_dlp: &str,
+    ffmpeg: &str,
+) -> anyhow::Result<()> {
+    let mut download_command = Command::new(yt_dlp);
+    download_command
+        .args(download_args(page_url))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    download_command.kill_on_drop(true);
+    let mut downloader = download_command
+        .spawn()
+        .with_context(|| missing_tool("yt-dlp"))?;
+    let downloader_stdout = downloader
+        .stdout
+        .take()
+        .context("yt-dlp stdout was not piped")?;
+    let downloader_error = read_pipe(
+        downloader
+            .stderr
+            .take()
+            .context("yt-dlp stderr was not piped")?,
+    );
+
+    let mut converter_command = Command::new(ffmpeg);
+    converter_command
+        .args(ffmpeg_args(pattern))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    converter_command.kill_on_drop(true);
+    let mut converter = converter_command
+        .spawn()
+        .with_context(|| missing_tool("ffmpeg"))?;
+    let converter_stdin = converter
+        .stdin
+        .take()
+        .context("ffmpeg stdin was not piped")?;
+    let converter_error = read_pipe(
+        converter
+            .stderr
+            .take()
+            .context("ffmpeg stderr was not piped")?,
+    );
+
+    let copy_task = tokio::spawn(async move {
+        let mut input = downloader_stdout;
+        let mut output = converter_stdin;
+        tokio::io::copy(&mut input, &mut output).await
+    });
+    let converter_status = converter.wait().await?;
+    let downloader_exited = downloader.try_wait()?.is_some();
+    if !downloader_exited {
+        let _ = downloader.start_kill();
+    }
+    let _ = copy_task.await;
+    let downloader_status = downloader.wait().await?;
+    let converter_error = converter_error.await.unwrap_or_default();
+    let downloader_error = downloader_error.await.unwrap_or_default();
+
+    if !converter_status.success() {
+        if downloader_exited && !downloader_status.success() {
+            bail!("yt-dlp failed: {}", process_error(&downloader_error));
+        }
+        bail!("ffmpeg failed: {}", process_error(&converter_error));
+    }
+    Ok(())
+}
+
+fn read_pipe<R>(mut pipe: R) -> tokio::task::JoinHandle<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut output = Vec::new();
+        let _ = pipe.read_to_end(&mut output).await;
+        output
+    })
+}
+
+fn process_error(output: &[u8]) -> String {
+    let detail = String::from_utf8_lossy(output)
+        .trim()
+        .chars()
+        .take(500)
+        .collect::<String>();
+    if detail.is_empty() {
+        "no error output".to_string()
+    } else {
+        detail
+    }
 }
 
 fn select_frames(frames: Vec<(String, Vec<u8>)>) -> Vec<VideoFrame> {
@@ -464,21 +554,13 @@ pub fn grounded_video_answer(sample: &VideoSample, readings: &str) -> String {
     out
 }
 
-fn ffmpeg_args(stream: &str, pattern: &str, referer: Option<&str>) -> Vec<String> {
-    let mut args = vec![
+fn ffmpeg_args(pattern: &str) -> Vec<String> {
+    vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
-        "-user_agent".to_string(),
-        BROWSER_UA.to_string(),
-    ];
-    if let Some(referer) = referer {
-        args.push("-headers".to_string());
-        args.push(format!("Referer: {referer}\r\n"));
-    }
-    args.extend([
         "-i".to_string(),
-        stream.to_string(),
+        "pipe:0".to_string(),
         "-vf".to_string(),
         format!("fps=1,scale={FRAME_WIDTH}:-2"),
         "-frames:v".to_string(),
@@ -486,19 +568,7 @@ fn ffmpeg_args(stream: &str, pattern: &str, referer: Option<&str>) -> Vec<String
         "-q:v".to_string(),
         "5".to_string(),
         pattern.to_string(),
-    ]);
-    args
-}
-
-fn referer(url: &str) -> Option<&'static str> {
-    let host = Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
-    if host.contains("bilibili.com") || host.contains("b23.tv") {
-        Some("https://www.bilibili.com/")
-    } else if host.contains("youtube.com") || host.contains("youtu.be") {
-        Some("https://www.youtube.com/")
-    } else {
-        None
-    }
+    ]
 }
 
 async fn run(command: &mut Command, timeout: Duration, tool: &str) -> anyhow::Result<String> {
@@ -582,15 +652,82 @@ mod tests {
 
     #[test]
     fn ffmpeg_command_samples_one_frame_per_second_up_to_the_cap() {
-        let args = ffmpeg_args(
-            "https://stream.example/video",
-            "out-%03d.jpg",
-            Some("https://www.youtube.com/"),
-        );
+        let args = ffmpeg_args("out-%03d.jpg");
         let joined = args.join(" ");
         assert!(joined.contains("fps=1"));
         assert!(joined.contains(format!("-frames:v {MAX_FRAMES}").as_str()));
-        assert!(joined.contains("Referer: https://www.youtube.com/"));
+    }
+
+    #[test]
+    fn ffmpeg_reads_media_from_stdin_not_a_signed_remote_url() {
+        let args = ffmpeg_args("out-%03d.jpg");
+        let input = args
+            .windows(2)
+            .find(|pair| pair[0] == "-i")
+            .map(|pair| pair[1].as_str());
+        assert_eq!(input, Some("pipe:0"));
+        assert!(!args.iter().any(|arg| arg.contains("videoplayback")));
+    }
+
+    #[test]
+    fn yt_dlp_pipes_the_video_without_resolving_a_signed_url() {
+        let url = "https://www.youtube.com/watch?v=TX9JYzt_PhM";
+        let args = download_args(url);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-o" && pair[1] == "-")
+        );
+        assert!(!args.iter().any(|arg| arg == "-g"));
+        assert!(args.iter().any(|arg| arg == "--quiet"));
+        let format = args
+            .windows(2)
+            .find(|pair| pair[0] == "-f")
+            .map(|pair| pair[1].as_str())
+            .unwrap();
+        assert!(format.starts_with("bestvideo[width<=640][ext=mp4]"));
+        assert_eq!(args.last().map(String::as_str), Some(url));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn piped_frames_stop_an_unfinished_download() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("libra-video-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let yt_dlp = root.join("yt-dlp");
+        let ffmpeg = root.join("ffmpeg");
+        std::fs::write(
+            &yt_dlp,
+            "#!/bin/sh\nwhile true; do printf '0123456789abcdef0123456789abcdef\\n'; done\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &ffmpeg,
+            "#!/bin/sh\nhead -c 128 >/dev/null || exit 1\nfor last do :; done\nout=$(printf '%s' \"$last\" | sed 's/%03d/001/')\nprintf 'jpg' > \"$out\" || exit 1\n",
+        )
+        .unwrap();
+        for path in [&yt_dlp, &ffmpeg] {
+            let mut permissions = std::fs::metadata(path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(path, permissions).unwrap();
+        }
+
+        let pattern = root.join("frame-%03d.jpg").to_string_lossy().into_owned();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pipe_frames(
+                "https://www.youtube.com/watch?v=TX9JYzt_PhM",
+                &pattern,
+                yt_dlp.to_str().unwrap(),
+                ffmpeg.to_str().unwrap(),
+            ),
+        )
+        .await
+        .expect("pipeline timed out")
+        .unwrap();
+        assert_eq!(std::fs::read(root.join("frame-001.jpg")).unwrap(), b"jpg");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

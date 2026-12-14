@@ -24,6 +24,7 @@ pub struct Msg {
 pub struct InlineImage {
     pub mime: String,
     pub data: Vec<u8>,
+    pub low_detail: bool,
 }
 
 pub fn msg(role: &str, content: impl Into<String>) -> Msg {
@@ -46,9 +47,14 @@ pub fn openai_message(m: &Msg) -> serde_json::Value {
     }
     let mut parts = vec![serde_json::json!({ "type": "text", "text": m.content })];
     for img in &m.images {
+        let mut image_url =
+            serde_json::json!({ "url": format!("data:{};base64,{}", img.mime, b64(&img.data)) });
+        if img.low_detail {
+            image_url["detail"] = serde_json::json!("low");
+        }
         parts.push(serde_json::json!({
             "type": "image_url",
-            "image_url": { "url": format!("data:{};base64,{}", img.mime, b64(&img.data)) }
+            "image_url": image_url
         }));
     }
     serde_json::json!({ "role": m.role, "content": parts })
@@ -498,7 +504,7 @@ pub(crate) async fn read_error_body(resp: reqwest::Response) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::output_truncated_msg;
+    use super::{InlineImage, msg, openai_message, output_truncated_msg};
 
     #[test]
     fn length_stop_is_a_budget_error() {
@@ -506,5 +512,30 @@ mod tests {
             "structured output was incomplete (finish_reason=length); increase the output budget"
         ));
         assert!(!output_truncated_msg("no JSON found in model output"));
+    }
+
+    #[test]
+    fn openai_images_only_carry_detail_when_low_detail_is_requested() {
+        let mut message = msg("user", "frames");
+        message.images = vec![
+            InlineImage {
+                mime: "image/jpeg".into(),
+                data: vec![1],
+                low_detail: true,
+            },
+            InlineImage {
+                mime: "image/png".into(),
+                data: vec![2],
+                low_detail: false,
+            },
+        ];
+        let encoded = openai_message(&message);
+        assert_eq!(
+            encoded
+                .pointer("/content/1/image_url/detail")
+                .and_then(|v| v.as_str()),
+            Some("low")
+        );
+        assert!(encoded.pointer("/content/2/image_url/detail").is_none());
     }
 }

@@ -354,6 +354,7 @@ async fn read_video_frames(
             user.images = vec![crate::llm::InlineImage {
                 mime: frame.mime.clone(),
                 data: frame.data.clone(),
+                low_detail: true,
             }];
             tasks.spawn(async move {
                 let result = llm
@@ -1112,7 +1113,7 @@ impl Pipeline {
                 }
             });
         }
-        let pictures = if req.files.is_empty() {
+        let pictures: Vec<crate::llm::InlineImage> = if req.files.is_empty() {
             Vec::new()
         } else {
             self.uploads
@@ -1122,6 +1123,13 @@ impl Pipeline {
                     tracing::warn!("could not load attached images: {e}");
                     Vec::new()
                 })
+                .into_iter()
+                .map(|(mime, data)| crate::llm::InlineImage {
+                    mime,
+                    data,
+                    low_detail: false,
+                })
+                .collect()
         };
         if self.halt(&turn, &answer, &blocks, &tx).await {
             return;
@@ -1598,10 +1606,7 @@ impl Pipeline {
         } else {
             // 8b. the short answer: one generation over the whole reference list.
             let mut ask = msg("user", &user_prompt);
-            ask.images = pictures
-                .into_iter()
-                .map(|(mime, data)| crate::llm::InlineImage { mime, data })
-                .collect();
+            ask.images = pictures;
             let request = ChatRequest {
                 messages: std::iter::once(msg("system", &system))
                     .chain(history)
@@ -2173,19 +2178,13 @@ impl Pipeline {
         &self,
         llm: &Llm,
         question: &str,
-        pictures: &[(String, Vec<u8>)],
+        pictures: &[crate::llm::InlineImage],
     ) -> Option<String> {
         let mut user = msg(
             "user",
             prompts::fill(prompts::IMAGE_LOOKUP_USER, &[("query", question)]),
         );
-        user.images = pictures
-            .iter()
-            .map(|(mime, data)| crate::llm::InlineImage {
-                mime: mime.clone(),
-                data: data.clone(),
-            })
-            .collect();
+        user.images = pictures.to_vec();
         let raw = llm
             .complete(ChatRequest {
                 messages: vec![msg("system", prompts::IMAGE_LOOKUP_SYSTEM), user],
