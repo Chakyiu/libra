@@ -164,18 +164,29 @@ function withToken(init?: RequestInit): RequestInit {
   };
 }
 
+/** Turn an API error body into a short settings-safe message. HTML gateway pages stay out. */
+export function friendlyApiError(status: number, statusText: string, body: string): string {
+  const fallback = `${status} ${statusText}`.trim() || `HTTP ${status}`;
+  const trimmed = body.trim();
+  if (!trimmed) return fallback;
+  const lower = trimmed.toLowerCase();
+  if (trimmed.startsWith("<") || lower.includes("<html") || lower.includes("<!doctype")) return fallback;
+  try {
+    const parsed = JSON.parse(trimmed);
+    const raw = parsed?.error?.message ?? parsed?.error ?? parsed?.message ?? trimmed;
+    const message = typeof raw === "string" ? raw : trimmed;
+    return message.replace(/^(bad request|not found|models error): /, "") || fallback;
+  } catch {
+    return trimmed.length > 240 ? `${fallback}: ${trimmed.slice(0, 240)}…` : trimmed;
+  }
+}
+
 export async function api<T = any>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, withToken(init));
   if (!res.ok) {
     if (res.status === 401) setLocked(true);
     const body = await res.text().catch(() => "");
-    let message = body;
-    try {
-      message = (JSON.parse(body)?.error?.message ?? body).replace(/^(bad request|not found): /, "");
-    } catch {
-      /* not JSON */
-    }
-    throw new ApiError(message || `${res.status} ${res.statusText}`, res.status);
+    throw new ApiError(friendlyApiError(res.status, res.statusText, body), res.status);
   }
   setLocked(false);
   return res.status === 204 ? (undefined as T) : res.json();

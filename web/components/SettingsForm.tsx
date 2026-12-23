@@ -532,6 +532,7 @@ type ModelFetch = { busy?: boolean; models?: string[]; note?: string; error?: bo
 function ProvidersPanel({ providers, onChange }: { providers: Provider[]; onChange: (p: Provider[], rename?: [string, string]) => void }) {
   const [added, setAdded] = useState<number | null>(null);
   const [listed, setListed] = useState<Record<number, ModelFetch>>({});
+  const autoListed = useRef(false);
   const update = (i: number, patch: Partial<Provider>, rename?: [string, string]) =>
     onChange(
       providers.map((p, j) => (j === i ? { ...p, ...patch } : p)),
@@ -564,12 +565,14 @@ function ProvidersPanel({ providers, onChange }: { providers: Provider[]; onChan
       }));
     } catch (e: any) {
       const timedOut = e?.name === "AbortError" || /abort/i.test(String(e?.message ?? ""));
+      const raw = String(e?.message ?? "Could not list models from this provider.");
+      const safe = /<!doctype|<html/i.test(raw) ? "Could not list models from this provider." : raw;
       setListed((cur) => ({
         ...cur,
         [i]: {
           busy: false,
           models: cur[i]?.models,
-          note: timedOut ? "Timed out listing models from this provider. The current selection was left as it is." : `${e.message} The current selection was left as it is.`,
+          note: timedOut ? "Timed out listing models from this provider. The current selection was left as it is." : `${safe} The current selection was left as it is.`,
           error: true,
         },
       }));
@@ -579,6 +582,17 @@ function ProvidersPanel({ providers, onChange }: { providers: Provider[]; onChan
   }
   const usable = providers.filter((p) => p.models.length > 0).length;
   const taken = (id: string) => providers.filter((p) => p.id === id).length;
+
+  // Opening settings should show the provider's /v1/models list, not wait for a click.
+  useEffect(() => {
+    if (autoListed.current || !providers.length) return;
+    autoListed.current = true;
+    providers.forEach((p, i) => {
+      if (canListModels(p.type) && p.base_url) void fetchModels(i, p);
+    });
+    // First paint only: later URL edits use the Fetch models button.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [providers]);
 
   const add = (preset: Preset) => {
     let id = preset.id;
