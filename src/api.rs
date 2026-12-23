@@ -26,6 +26,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/health", get(health))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/models", get(models))
+        .route("/providers/models", post(provider_models))
         .route("/chats", get(list_chats).post(create_chat))
         .route(
             "/chats/{id}",
@@ -180,6 +181,55 @@ async fn put_settings(
 
 async fn models(State(app): State<Arc<App>>) -> Json<Value> {
     Json(app.settings.get().model_options())
+}
+
+/// Settings form: list what an OpenAI-compatible provider actually serves.
+/// Blank `base_url` / `api_key` fall back to the saved provider of the same id,
+/// so a stored key never has to be retyped just to refresh the list.
+#[derive(Deserialize, Default)]
+struct ProviderModelsBody {
+    #[serde(default)]
+    id: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    api_key: String,
+}
+
+fn parse_provider_kind(raw: &str) -> LibraResult<crate::config::ProviderKind> {
+    serde_json::from_value(Value::String(raw.to_string()))
+        .map_err(|_| LibraError::BadRequest(format!("unknown provider type '{raw}'")))
+}
+
+async fn provider_models(
+    State(app): State<Arc<App>>,
+    Json(body): Json<ProviderModelsBody>,
+) -> LibraResult<Json<Value>> {
+    let cfg = app.settings.get();
+    let saved = cfg.provider(body.id.trim());
+    let kind = if body.kind.trim().is_empty() {
+        saved
+            .map(|p| p.kind)
+            .unwrap_or(crate::config::ProviderKind::OpenAiCompatible)
+    } else {
+        parse_provider_kind(body.kind.trim())?
+    };
+    if !crate::llm::openai::lists_openai_models(kind) {
+        return Err(LibraError::BadRequest(
+            "this provider type does not list models over /v1/models".into(),
+        ));
+    }
+    let saved_base = saved.map(|p| p.base_url.as_str()).unwrap_or("");
+    let saved_key = saved.map(|p| p.api_key.as_str()).unwrap_or("");
+    let mut base = choose(&body.base_url, saved_base);
+    if base.is_empty() {
+        base = crate::llm::default_base(kind);
+    }
+    let key = choose(&body.api_key, saved_key);
+    let models = crate::llm::openai::list_models(&app.http, &base, &key).await?;
+    Ok(Json(json!({ "models": models })))
 }
 
 // ----------------------------------------------------------------- memory
@@ -1032,5 +1082,75 @@ mod tests {
             checked_notify_url("https://example.com/hook").unwrap(),
             "https://example.com/hook"
         );
+    }
+
+    async fn serve_provider_models(body: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn provider_models_proxies_a_mocked_openai_list() {
+        let base = serve_provider_models(
+            r#"{"object":"list","data":[{"id":"mock-chat"},{"id":"mock-embed"}]}"#,
+        )
+        .await;
+        let app = test_app(25).await;
+        let payload = json!({
+            "type": "open_ai_compatible",
+            "base_url": base,
+            "api_key": "secret-should-not-come-back"
+        });
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/providers/models")
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let res = router(app).oneshot(request).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["models"], json!(["mock-chat", "mock-embed"]));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains("secret-should-not-come-back"),
+            "the proxy must not echo the API key: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_models_rejects_anthropic() {
+        let app = test_app(25).await;
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/providers/models")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"type": "anthropic", "base_url": "https://api.anthropic.com"}).to_string(),
+            ))
+            .unwrap();
+        let res = router(app).oneshot(request).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 }

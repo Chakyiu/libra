@@ -459,7 +459,7 @@ pub fn resolve_embed(cfg: &Config, http: &Client, reference: &str) -> Result<Llm
     resolve_chat(cfg, http, reference)
 }
 
-fn default_base(kind: ProviderKind) -> String {
+pub(crate) fn default_base(kind: ProviderKind) -> String {
     match kind {
         ProviderKind::Anthropic => "https://api.anthropic.com".into(),
         ProviderKind::Gemini => "https://generativelanguage.googleapis.com".into(),

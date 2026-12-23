@@ -357,6 +357,7 @@ multi-user auth in front of it with a reverse proxy.
 | `POST /api/jobs/{id}/run` | start it now, outside its schedule |
 | `GET /api/jobs/{id}/runs?limit=20` | run history: status, exit code, stdout, stderr, and `chat_id` for prompt jobs |
 | `GET /api/settings` · `PUT /api/settings` | read / patch the whole config, applied hot |
+| `POST /api/providers/models` | `{id, type, base_url, api_key}` → `{models: [id, …]}` — lists an OpenAI-compatible provider’s `/v1/models`. Blank URL or key uses the saved provider of that id. The key stays on this host |
 | `GET /api/models` · `GET /api/health` | model ids · status + redis + providers |
 
 SSE frames are `data: {...}` with `type`: `id` (chat id), `b` (block), `t` (reasoning delta),

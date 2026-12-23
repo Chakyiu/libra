@@ -68,6 +68,17 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def do_GET(self):
+        if self.path.rstrip("/").endswith("/models"):
+            return self.json({
+                "object": "list",
+                "data": [
+                    {"id": "mock-chat", "object": "model"},
+                    {"id": "mock-embed", "object": "model"},
+                ],
+            })
+        self.send_error(404)
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
 
