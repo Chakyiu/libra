@@ -386,10 +386,123 @@ pub async fn ollama_embed_native(
         .collect())
 }
 
+/// How long a `/v1/models` listing may take. Chat can stream for minutes; a
+/// settings fetch that hangs that long just looks like the button is stuck.
+const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// True for provider kinds that speak the OpenAI chat API, including Ollama's
+/// `/v1` compatibility layer.
+pub fn lists_openai_models(kind: crate::config::ProviderKind) -> bool {
+    matches!(
+        kind,
+        crate::config::ProviderKind::Ollama
+            | crate::config::ProviderKind::OpenAi
+            | crate::config::ProviderKind::OpenRouter
+            | crate::config::ProviderKind::Custom
+            | crate::config::ProviderKind::OpenAiCompatible
+    )
+}
+
+/// `{base}/models`, with a trailing slash on `base` ignored.
+pub fn models_endpoint(base: &str) -> Result<String, LibraError> {
+    let base = base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(LibraError::BadRequest(
+            "a provider base URL is required to list models".into(),
+        ));
+    }
+    let url = format!("{base}/models");
+    let parsed = url::Url::parse(&url).map_err(|_| {
+        LibraError::BadRequest(format!("provider base URL '{base}' is not a valid URL"))
+    })?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(LibraError::BadRequest(
+            "provider base URL must be http or https".into(),
+        ));
+    }
+    Ok(url)
+}
+
+/// Pull model ids out of an OpenAI-compatible `/v1/models` body.
+/// Accepts `{ "data": [ { "id": "…" } ] }`, `{ "data": [ "…" ] }`, a bare
+/// array, and `name` in place of `id` for servers that use that field.
+pub fn parse_models_list(value: &Value) -> Vec<String> {
+    let items = value
+        .get("data")
+        .and_then(|d| d.as_array())
+        .or_else(|| value.as_array());
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for item in items {
+        let raw = item.as_str().or_else(|| {
+            item.get("id")
+                .and_then(|v| v.as_str())
+                .or_else(|| item.get("name").and_then(|v| v.as_str()))
+        });
+        let Some(id) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !ids.iter().any(|seen| seen == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+/// Ask an OpenAI-compatible provider which models it serves. The API key stays
+/// on this host: the browser never calls the provider itself.
+pub async fn list_models(http: &Client, base: &str, key: &str) -> Result<Vec<String>, LibraError> {
+    list_models_with_timeout(http, base, key, LIST_TIMEOUT).await
+}
+
+pub async fn list_models_with_timeout(
+    http: &Client,
+    base: &str,
+    key: &str,
+    timeout: std::time::Duration,
+) -> Result<Vec<String>, LibraError> {
+    let url = models_endpoint(base)?;
+    let mut req = http.get(&url).timeout(timeout);
+    if !key.is_empty() {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.map_err(|e| {
+        if e.is_timeout() {
+            LibraError::Provider {
+                provider: "models".into(),
+                message: "timed out listing models from this provider".into(),
+            }
+        } else {
+            LibraError::Provider {
+                provider: "models".into(),
+                message: format!("could not reach this provider: {}", error_detail(&e)),
+            }
+        }
+    })?;
+    if !resp.status().is_success() {
+        return Err(LibraError::Provider {
+            provider: "models".into(),
+            message: read_error_body(resp).await,
+        });
+    }
+    let value: Value = resp.json().await.map_err(|e| LibraError::Provider {
+        provider: "models".into(),
+        message: format!("provider returned a response that is not a model list: {e}"),
+    })?;
+    Ok(parse_models_list(&value))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{embeddings_by_index, message_text};
+    use super::{
+        embeddings_by_index, list_models_with_timeout, message_text, models_endpoint,
+        parse_models_list,
+    };
     use serde_json::json;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn reads_content_before_reasoning() {
@@ -433,5 +546,129 @@ mod tests {
     fn missing_index_field_falls_back_to_position() {
         let data = vec![json!({"embedding": [7.0]}), json!({"embedding": [8.0]})];
         assert_eq!(embeddings_by_index(&data, 2), vec![vec![7.0], vec![8.0]]);
+    }
+
+    #[test]
+    fn parses_openai_models_list_and_skips_blanks_and_duplicates() {
+        let v = json!({
+            "object": "list",
+            "data": [
+                {"id": "gpt-4.1-mini", "object": "model"},
+                {"id": "  "},
+                {"name": "local-llama"},
+                {"id": "gpt-4.1-mini"},
+                "plain-id",
+                {"object": "model"}
+            ]
+        });
+        assert_eq!(
+            parse_models_list(&v),
+            vec!["gpt-4.1-mini", "local-llama", "plain-id"]
+        );
+    }
+
+    #[test]
+    fn parses_a_bare_array_and_treats_a_missing_list_as_empty() {
+        assert_eq!(
+            parse_models_list(&json!(["b", "a"])),
+            vec!["b".to_string(), "a".to_string()]
+        );
+        assert!(parse_models_list(&json!({"object": "list"})).is_empty());
+        assert!(parse_models_list(&json!({"data": []})).is_empty());
+    }
+
+    #[test]
+    fn models_endpoint_requires_http_and_appends_models() {
+        assert_eq!(
+            models_endpoint("http://127.0.0.1:1234/v1/").unwrap(),
+            "http://127.0.0.1:1234/v1/models"
+        );
+        assert!(models_endpoint("").is_err());
+        assert!(models_endpoint("ftp://example.com/v1").is_err());
+        assert!(models_endpoint("not a url").is_err());
+    }
+
+    async fn read_headers(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16_384 {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    async fn serve_models(status: &str, body: &str) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status.to_string();
+        let body = body.to_string();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_headers(&mut stream).await;
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            request
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    #[tokio::test]
+    async fn lists_models_from_a_mocked_openai_response() {
+        let body = r#"{"object":"list","data":[{"id":"mock-chat"},{"id":"mock-embed"}]}"#;
+        let (base, server) = serve_models("200 OK", body).await;
+        let http = reqwest::Client::new();
+        let models = list_models_with_timeout(&http, &base, "test-key", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(models, vec!["mock-chat", "mock-embed"]);
+        let request = server.await.unwrap().to_ascii_lowercase();
+        assert!(request.contains("get /v1/models"), "{request}");
+        assert!(
+            request.contains("authorization: bearer test-key"),
+            "{request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_error_does_not_invent_models() {
+        let (base, server) = serve_models("401 Unauthorized", r#"{"error":"bad key"}"#).await;
+        let http = reqwest::Client::new();
+        let err = list_models_with_timeout(&http, &base, "wrong", Duration::from_secs(2))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("401"), "{err}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn listing_models_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let http = reqwest::Client::new();
+        let err = list_models_with_timeout(
+            &http,
+            &format!("http://{addr}/v1"),
+            "",
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("timed out"), "{err}");
     }
 }

@@ -3,11 +3,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import Topbar, { VERSION, useHost } from "@/components/Topbar";
+import FetchedModelSelect from "@/components/FetchedModelSelect";
 import { CodeIcon, FlameIcon, GlobeIcon, PlusIcon, SearchIcon, ShieldIcon } from "@/components/icons";
 import { useInstance } from "@/components/instance";
 import { useThreads } from "@/components/threads";
 import { Chat, Provider, Settings, api, deleteChat, putJson } from "@/lib/api";
 import { modelLabel, plural } from "@/lib/format";
+import { canListModels } from "@/lib/providerModels";
 import { LEADING_MAX, LEADING_MIN, PREF_DEFAULTS, SIZE_MAX, SIZE_MIN, setPref, usePref } from "@/lib/prefs";
 
 type Tab = "search" | "answering" | "providers" | "appearance" | "notifications" | "data";
@@ -62,8 +64,8 @@ const PROVIDER_TYPES: Record<string, string> = {
 };
 
 /**
- * Connection details for each kind of provider. Model names are only ever placeholders:
- * which models a provider serves is the user's to list.
+ * Connection details for each kind of provider. Model names are placeholders:
+ * OpenAI-compatible providers can list what they serve; anything else is typed by hand.
  */
 type Preset = { type: string; id: string; name: string; base: string; key: boolean; models: string; embedding: string; note?: string };
 
@@ -431,7 +433,7 @@ function AnsweringPanel({ s, set, onAddProvider }: { s: Settings; set: SetField;
 
       {chat.length === 0 ? (
         <div className="callout panel__callout">
-          <b>No models to choose from yet.</b> Add a model provider and list the models it serves — they show up here.
+          <b>No models to choose from yet.</b> Add a model provider and fetch or list the models it serves — they show up here.
           <div>
             <button type="button" className="btn" onClick={onAddProvider}>
               Add a model provider
@@ -525,13 +527,56 @@ function AnsweringPanel({ s, set, onAddProvider }: { s: Settings; set: SetField;
   );
 }
 
+type ModelFetch = { busy?: boolean; models?: string[]; note?: string; error?: boolean };
+
 function ProvidersPanel({ providers, onChange }: { providers: Provider[]; onChange: (p: Provider[], rename?: [string, string]) => void }) {
   const [added, setAdded] = useState<number | null>(null);
+  const [listed, setListed] = useState<Record<number, ModelFetch>>({});
   const update = (i: number, patch: Partial<Provider>, rename?: [string, string]) =>
     onChange(
       providers.map((p, j) => (j === i ? { ...p, ...patch } : p)),
       rename,
     );
+
+  async function fetchModels(i: number, p: Provider) {
+    setListed((cur) => ({ ...cur, [i]: { ...cur[i], busy: true, note: undefined, error: false } }));
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 20_000);
+    try {
+      const r = await api<{ models: string[] }>("/api/providers/models", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: p.id, type: p.type, base_url: p.base_url, api_key: p.api_key }),
+        signal: ctrl.signal,
+      });
+      const models = Array.isArray(r.models) ? r.models.filter(Boolean) : [];
+      if (!models.length) {
+        // Keep whatever is already typed or saved; an empty list is not a reason to clear it.
+        setListed((cur) => ({
+          ...cur,
+          [i]: { busy: false, models: [], note: "This provider returned no models. Type a model id below.", error: false },
+        }));
+        return;
+      }
+      setListed((cur) => ({
+        ...cur,
+        [i]: { busy: false, models, note: `${plural(models.length, "model")} from this provider. Pick the ones to use, or type an id below.` },
+      }));
+    } catch (e: any) {
+      const timedOut = e?.name === "AbortError" || /abort/i.test(String(e?.message ?? ""));
+      setListed((cur) => ({
+        ...cur,
+        [i]: {
+          busy: false,
+          models: cur[i]?.models,
+          note: timedOut ? "Timed out listing models from this provider. The current selection was left as it is." : `${e.message} The current selection was left as it is.`,
+          error: true,
+        },
+      }));
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
   const usable = providers.filter((p) => p.models.length > 0).length;
   const taken = (id: string) => providers.filter((p) => p.id === id).length;
 
@@ -554,7 +599,7 @@ function ProvidersPanel({ providers, onChange }: { providers: Provider[]; onChan
       <header>
         <p className="kicker">{providers.length ? `${plural(providers.length, "provider")} · ${usable} with models` : "None added yet"}</p>
         <h2>Model providers</h2>
-        <p>Libra writes answers with the models you add here, addressed as provider/model. Local providers keep question text on this host; remote ones send it to that service.</p>
+        <p>Libra writes answers with the models you add here, addressed as provider/model. OpenAI-compatible providers can list what they serve; you can still type a model id. Local providers keep question text on this host; remote ones send it to that service.</p>
       </header>
 
       {!providers.length && (
@@ -578,6 +623,7 @@ function ProvidersPanel({ providers, onChange }: { providers: Provider[]; onChan
                 className="btn btn--quiet btn--danger"
                 onClick={() => {
                   setAdded(null);
+                  setListed({});
                   onChange(providers.filter((_, j) => j !== i));
                 }}
               >
@@ -629,8 +675,28 @@ function ProvidersPanel({ providers, onChange }: { providers: Provider[]; onChan
                   onChange={(e) => update(i, { api_key: e.target.value })}
                 />
               </label>
-              <label className="field-label">
+              <div className="field-label">
                 <span>Chat models</span>
+                {canListModels(p.type) && (
+                  <div className="model-fetch">
+                    <button type="button" className="btn" onClick={() => fetchModels(i, p)} disabled={!!listed[i]?.busy || !p.base_url}>
+                      {listed[i]?.busy ? "Fetching…" : "Fetch models"}
+                    </button>
+                    {!!listed[i]?.models?.length && (
+                      <FetchedModelSelect
+                        saved={p.models}
+                        fetched={listed[i]!.models!}
+                        onChange={(v) => update(i, { models: v })}
+                        label={`${p.name} chat models from provider`}
+                      />
+                    )}
+                    {listed[i]?.note && (
+                      <p className={`provider__note${listed[i]?.error ? " is-warn" : ""}`} role="status">
+                        {listed[i]?.note}
+                      </p>
+                    )}
+                  </div>
+                )}
                 <ListInput
                   label={`${p.name} chat models`}
                   value={p.models}
@@ -638,7 +704,7 @@ function ProvidersPanel({ providers, onChange }: { providers: Provider[]; onChan
                   autoFocus={fresh && !preset.key}
                   onChange={(v) => update(i, { models: v })}
                 />
-              </label>
+              </div>
               <label className="field-label">
                 <span>Embedding models</span>
                 <ListInput
@@ -649,7 +715,13 @@ function ProvidersPanel({ providers, onChange }: { providers: Provider[]; onChan
                 />
               </label>
             </div>
-            {!p.models.length && <p className="provider__note is-warn">List the chat models it serves, comma-separated — there’s nothing to answer with until you do.</p>}
+            {!p.models.length && (
+              <p className="provider__note is-warn">
+                {canListModels(p.type)
+                  ? "Fetch the chat models it serves, or type them comma-separated — there’s nothing to answer with until you do."
+                  : "List the chat models it serves, comma-separated — there’s nothing to answer with until you do."}
+              </p>
+            )}
           </div>
         );
       })}
@@ -657,7 +729,7 @@ function ProvidersPanel({ providers, onChange }: { providers: Provider[]; onChan
       <div className="srow srow--last">
         <div>
           <p className="srow__label">Add a provider</p>
-          <p className="srow__help">Picks the connection details for you; you list the models.</p>
+          <p className="srow__help">Picks the connection details for you. Fetch the models an OpenAI-compatible server lists, or type the ids.</p>
         </div>
         <div className="srow__control chips provider-presets">
           {PRESETS.map((preset) => (

@@ -108,6 +108,15 @@
 }
 .provider__note.is-warn { color: var(--warn); margin: 12px 0 0; }
 
+.model-fetch { display: flex; flex-direction: column; gap: 8px; }
+.model-fetch .provider__note { margin: 0; }
+.model-picker {
+  width: 100%;
+  min-height: 6.5rem;
+  font-family: var(--font-mono);
+  font-size: calc(12 / 15 * 1rem);
+}
+
 .provider-presets { flex-wrap: wrap; justify-content: flex-end; max-width: 26rem; }
 
 .field-error { font-style: normal; font-size: calc(11.5 / 15 * 1rem); color: var(--accent); }
