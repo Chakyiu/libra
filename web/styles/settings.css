@@ -109,7 +109,7 @@
 .provider__note.is-warn { color: var(--warn); margin: 12px 0 0; }
 
 .model-fetch { display: flex; flex-direction: column; gap: 8px; }
-.model-fetch .provider__note { margin: 0; }
+.model-fetch .provider__note { margin: 0; overflow-wrap: anywhere; }
 .model-picker {
   width: 100%;
   min-height: 6.5rem;

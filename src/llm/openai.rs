@@ -423,6 +423,45 @@ pub fn models_endpoint(base: &str) -> Result<String, LibraError> {
     Ok(url)
 }
 
+/// Primary `{base}/models`, plus `{base}/v1/models` when the saved URL omitted `/v1`.
+/// llama.cpp and Ollama both speak OpenAI on `/v1`; a host:port base otherwise 404s.
+pub fn model_list_urls(base: &str) -> Result<Vec<String>, LibraError> {
+    let primary = models_endpoint(base)?;
+    let mut urls = vec![primary];
+    let trimmed = base.trim().trim_end_matches('/');
+    if !trimmed.ends_with("/v1") {
+        let alt = models_endpoint(&format!("{trimmed}/v1"))?;
+        if !urls.iter().any(|seen| seen == &alt) {
+            urls.push(alt);
+        }
+    }
+    Ok(urls)
+}
+
+/// Keep a models-list failure short enough to show in settings. HTML error
+/// pages (Cloudflare 502, reverse-proxy screens) must not land in the UI.
+pub fn summarize_models_error(status: reqwest::StatusCode, body: &str) -> String {
+    let trimmed = body.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_html =
+        trimmed.starts_with('<') || lower.contains("<html") || lower.contains("<!doctype");
+    if trimmed.is_empty() || looks_html {
+        return format!("upstream {status}");
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        let msg = value
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .or_else(|| value.get("error").and_then(|v| v.as_str()))
+            .or_else(|| value.get("message").and_then(|v| v.as_str()));
+        if let Some(msg) = msg.map(str::trim).filter(|s| !s.is_empty()) {
+            return format!("upstream {status}: {msg}");
+        }
+    }
+    let short: String = trimmed.chars().take(240).collect();
+    format!("upstream {status}: {short}")
+}
+
 /// Pull model ids out of an OpenAI-compatible `/v1/models` body.
 /// Accepts `{ "data": [ { "id": "…" } ] }`, `{ "data": [ "…" ] }`, a bare
 /// array, and `name` in place of `id` for servers that use that field.
@@ -463,42 +502,58 @@ pub async fn list_models_with_timeout(
     key: &str,
     timeout: std::time::Duration,
 ) -> Result<Vec<String>, LibraError> {
-    let url = models_endpoint(base)?;
-    let mut req = http.get(&url).timeout(timeout);
-    if !key.is_empty() {
-        req = req.bearer_auth(key);
-    }
-    let resp = req.send().await.map_err(|e| {
-        if e.is_timeout() {
-            LibraError::Provider {
-                provider: "models".into(),
-                message: "timed out listing models from this provider".into(),
-            }
-        } else {
-            LibraError::Provider {
-                provider: "models".into(),
-                message: format!("could not reach this provider: {}", error_detail(&e)),
-            }
+    let urls = model_list_urls(base)?;
+    let last = urls.len().saturating_sub(1);
+    let mut last_error = None;
+    for (i, url) in urls.iter().enumerate() {
+        let mut req = http.get(url).timeout(timeout);
+        if !key.is_empty() {
+            req = req.bearer_auth(key);
         }
-    })?;
-    if !resp.status().is_success() {
-        return Err(LibraError::Provider {
+        let resp = req.send().await.map_err(|e| {
+            if e.is_timeout() {
+                LibraError::Provider {
+                    provider: "models".into(),
+                    message: "timed out listing models from this provider".into(),
+                }
+            } else {
+                LibraError::Provider {
+                    provider: "models".into(),
+                    message: format!("could not reach this provider: {}", error_detail(&e)),
+                }
+            }
+        })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let message = summarize_models_error(status, &body);
+            // A base URL without `/v1` often 404s on `/models`; try `/v1/models` next.
+            if i < last && matches!(status.as_u16(), 404 | 405) {
+                last_error = Some(message);
+                continue;
+            }
+            return Err(LibraError::Provider {
+                provider: "models".into(),
+                message,
+            });
+        }
+        let value: Value = resp.json().await.map_err(|e| LibraError::Provider {
             provider: "models".into(),
-            message: read_error_body(resp).await,
-        });
+            message: format!("provider returned a response that is not a model list: {e}"),
+        })?;
+        return Ok(parse_models_list(&value));
     }
-    let value: Value = resp.json().await.map_err(|e| LibraError::Provider {
+    Err(LibraError::Provider {
         provider: "models".into(),
-        message: format!("provider returned a response that is not a model list: {e}"),
-    })?;
-    Ok(parse_models_list(&value))
+        message: last_error.unwrap_or_else(|| "provider returned no model list".into()),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        embeddings_by_index, list_models_with_timeout, message_text, models_endpoint,
-        parse_models_list,
+        embeddings_by_index, list_models_with_timeout, message_text, model_list_urls,
+        models_endpoint, parse_models_list, summarize_models_error,
     };
     use serde_json::json;
     use std::time::Duration;
@@ -588,6 +643,41 @@ mod tests {
         assert!(models_endpoint("not a url").is_err());
     }
 
+    #[test]
+    fn model_list_urls_adds_v1_when_the_base_omits_it() {
+        assert_eq!(
+            model_list_urls("http://127.0.0.1:8080/v1").unwrap(),
+            vec!["http://127.0.0.1:8080/v1/models"]
+        );
+        assert_eq!(
+            model_list_urls("http://127.0.0.1:8080").unwrap(),
+            vec![
+                "http://127.0.0.1:8080/models",
+                "http://127.0.0.1:8080/v1/models"
+            ]
+        );
+    }
+
+    #[test]
+    fn summarize_models_error_hides_html_and_reads_json_messages() {
+        let html = "<!DOCTYPE html><html><head><title>502: Bad gateway</title></head><body>Bad gateway</body></html>";
+        assert_eq!(
+            summarize_models_error(reqwest::StatusCode::BAD_GATEWAY, html),
+            "upstream 502 Bad Gateway"
+        );
+        assert_eq!(
+            summarize_models_error(
+                reqwest::StatusCode::UNAUTHORIZED,
+                r#"{"error":{"message":"Invalid API Key","type":"authentication_error","code":401}}"#
+            ),
+            "upstream 401 Unauthorized: Invalid API Key"
+        );
+        assert_eq!(
+            summarize_models_error(reqwest::StatusCode::UNAUTHORIZED, r#"{"error":"bad key"}"#),
+            "upstream 401 Unauthorized: bad key"
+        );
+    }
+
     async fn read_headers(stream: &mut tokio::net::TcpStream) -> String {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 512];
@@ -648,7 +738,67 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("401"), "{err}");
+        assert!(err.contains("bad key"), "{err}");
+        assert!(!err.contains("<html"), "{err}");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_html_gateway_error_is_not_dumped_into_the_message() {
+        let (base, server) = serve_models(
+            "502 Bad Gateway",
+            "<!DOCTYPE html><html><body>Bad gateway</body></html>",
+        )
+        .await;
+        let http = reqwest::Client::new();
+        let err = list_models_with_timeout(&http, &base, "", Duration::from_secs(2))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("502"), "{err}");
+        assert!(!err.to_ascii_lowercase().contains("<html"), "{err}");
+        assert!(!err.contains("<!DOCTYPE"), "{err}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lists_models_when_the_base_url_omits_v1() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let request = read_headers(&mut stream).await;
+                    let (status, body) = if request.to_ascii_lowercase().contains("get /v1/models")
+                    {
+                        (
+                            "200 OK",
+                            r#"{"object":"list","data":[{"id":"qwen4-35b-a3b-gsq-rco-q4_k_s"}]}"#,
+                        )
+                    } else {
+                        ("404 Not Found", r#"{"error":"not found"}"#)
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let http = reqwest::Client::new();
+        let models = list_models_with_timeout(
+            &http,
+            &format!("http://{addr}"),
+            "llama-key",
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(models, vec!["qwen4-35b-a3b-gsq-rco-q4_k_s"]);
     }
 
     #[tokio::test]
