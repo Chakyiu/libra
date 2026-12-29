@@ -273,7 +273,6 @@ function TurnView({ turn, chatId, index, last, busy, fileNames, fileRefs, asked,
                     </span>
                   )
                 )}
-                {stats.memorySkipped === "local_only" && <span className="meta">recall paused — remote model</span>}
                 {stats.memorySkipped === "embedding_unavailable" && memories.length === 0 && <span className="meta">memory recall unavailable</span>}
                 {turn.phase === "stopped" && <span className="meta">stopped early</span>}
               </>

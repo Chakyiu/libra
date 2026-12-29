@@ -198,9 +198,8 @@ well: the composer shows **Memory paused**, and the API skips recall and extract
 `use_memory` is omitted or `true`. Image-only turns keep the usual recall rule. A follow-up that
 only rewrites the previous answer does not recall memory. Automator prompt jobs do not use memory.
 
-**Local-only memory** is on by default. Automatic saving is skipped when the resolved light model
-(**Settings → Answering → Fast model**) is remote, including when an unset Fast model falls back
-to a remote answer model.
+Automatic saving uses the configured fast model. Libra does not decide from the provider URL
+whether that model is local.
 
 ### Manual Remember
 
@@ -220,10 +219,8 @@ An unpinned preference that is unindexed, or that does not match this question, 
 writer, so it does not change the reply language. Search-query language still follows the current
 question.
 
-Without an embedding model you can still save and pin; relevance recall needs embeddings. If
-local-only mode blocks a remote embedding model, the text is still saved with an empty embedding.
-Pick a local embedding model and **Re-index** to make those rows searchable. Recall is skipped
-when local-only mode is on and the embedding model or the answer model is remote.
+Without an embedding model you can still save and pin; relevance recall needs embeddings. Saving
+and **Re-index** use the embedding model chosen in **Settings → Answering**.
 
 ### Edit and clear
 
@@ -431,7 +428,7 @@ multi-user auth in front of it with a reverse proxy.
 | `POST /api/memories` | `{kind, title, content, pinned, source_chat_id, source_message_id}` → the saved row. Manual create accepts `fact` only. Title ≤ 60 characters, content ≤ 500; secrets are refused |
 | `GET /api/memories/{id}` · `PATCH /api/memories/{id}` · `DELETE /api/memories/{id}` | read / patch `{title, content, pinned, enabled}` / delete. PATCH keeps the original `kind` |
 | `DELETE /api/memories` | clear every memory, including automatic summaries → `{deleted}` |
-| `POST /api/memories/reindex` | rebuild empty or stale embeddings with the current embedding model → `{reindexed, updated, total}`. Refused when no embedding model is set, or when local-only memory is on and that model is remote |
+| `POST /api/memories/reindex` | rebuild empty or stale embeddings with the current embedding model → `{reindexed, updated, total}`. Refused when no embedding model is set |
 | `GET /api/search?q=&kind=web\|news\|images\|videos` | raw provider results (Redis cached) |
 | `GET /api/suggestions?q=` | search autocomplete |
 | `GET /api/discover?topic=tech\|finance\|art\|sports\|entertainment` | recent news for that topic; a story opens a thread that summarises its URL |

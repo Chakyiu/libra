@@ -1129,7 +1129,7 @@ impl Pipeline {
             match cut(
                 &turn.cancel,
                 &tx,
-                crate::memory::recall(&self.db, &cfg, &self.http, &search_query, &answer_model),
+                crate::memory::recall(&self.db, &cfg, &self.http, &search_query),
             )
             .await
             {

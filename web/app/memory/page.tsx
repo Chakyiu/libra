@@ -179,7 +179,6 @@ export default function MemoryPage() {
             <div className="meta">
               <span>
                 <Link href="/settings/?tab=answering">Memory settings</Link>
-                {settings.memoryLocalOnly !== false ? " · Local models only" : " · Remote models allowed"}
               </span>
               {stats?.active_embedding_model && <span>Embedding: {stats.active_embedding_model}</span>}
             </div>
