@@ -12,7 +12,7 @@ One binary serves the API and the pre-built UI.
 </p>
 
 <p align="center">
-<a href="LICENSE">MIT</a> · <a href="#quickstart">Quickstart</a> · <a href="#how-it-works">How it works</a> · <a href="#the-automator">The Automator</a> · <a href="#http-api">HTTP API</a> · <a href="#configuration">Configuration</a>
+<a href="LICENSE">MIT</a> · <a href="#quickstart">Quickstart</a> · <a href="#how-it-works">How it works</a> · <a href="#memory">Memory</a> · <a href="#the-automator">The Automator</a> · <a href="#http-api">HTTP API</a> · <a href="#configuration">Configuration</a>
 </p>
 
 <p align="center">
@@ -34,7 +34,8 @@ One binary serves the API and the pre-built UI.
 - **Video understanding.** Paste a YouTube (`youtube.com`, `youtu.be`) or Bilibili (`bilibili.com`, `b23.tv`) link into a question. The light model chooses how many frames to read (up to 120 for cost control), and Libra spaces them across the full video instead of stopping at the first 120 seconds. The configured vision-capable answer model reads those frames one at a time and uses the readings to answer the request — a summary is organized around the video's content and progression rather than a frame-by-frame description. The extraction timeout is the video duration plus 120 seconds. It prefers a video stream up to 640 px wide and falls back to other playable formats when necessary, including portrait videos. `yt-dlp` and `ffmpeg` must be on `PATH`.
 - **Image and video results, a Discover feed** (tech, finance, art, sports, entertainment) that opens a thread summarising the story, and optional image generation.
 - **An Automator.** Cron jobs Libra runs for you: one shell line inside a throwaway [microsandbox](https://github.com/superradcompany/microsandbox) microVM, or a saved question whose answer is filed as a thread. Per-job timezone, the last run's output sitting in the list itself, run-now, and a message when a run ends — a webhook per job, or Telegram for the whole instance. Or say one sentence and the AI helper writes the job.
-- **Multilingual.** Ask in Chinese, get a Chinese answer and a Chinese thread title.
+- **Saved memory.** After a successful answer, Libra can store a short summary of a preference or standing fact — reply language, units, timezone, tools — and recall it on a later question. You can edit, pause, pin, delete, or clear those memories. Secrets are refused. Memory never plans searches.
+- **Multilingual.** Ask in Chinese, get a Chinese answer and a Chinese thread title. A recalled reply-language preference wins unless this request names another language.
 - **Stops, survives, reloads.** Answers stream over SSE; reloading mid-answer restores the partial turn and keeps polling. Stopping keeps what was written. No accounts, no cookies, no telemetry.
 - **Optional access token.** Set one env var and every `/api` call needs it; cross-origin access is closed by default. See [Securing it](#securing-it).
 - **Made for reading.** Serif or sans answer typeface, an answer-width slider, light / dark / system, `/` to ask from anywhere, `N` for a new thread.
@@ -64,16 +65,23 @@ filter → rerank   the light model drops dead sources, the rerank model orders 
   ↓
 answer            the answer model writes, citing [n] for every claim
   ↓               → a discussion report outlines 4–6 sections first, then writes them one by one
-references · images · videos · follow-up questions
+  ↓               → saved memories are recalled here, never during search planning
+references · images · videos · follow-up questions · recalled memories
+  ↓
+extract           after a done answer, the light model may save or update short summaries
 ```
 
 Uploaded documents (chunked + embedded) and attached images are retrieved alongside the web
-searches and land in the same reference list. Everything above streams to the browser as blocks
-over one SSE connection, and every block is stored, so a thread reloads exactly as it was answered.
+searches and land in the same reference list. A turn that answers from attached text documents
+pauses both memory recall and automatic saving. Recalled memories stream as a `memory` block.
+Everything through the answer streams to the browser as blocks over one SSE connection, and every
+block is stored, so a thread reloads exactly as it was answered. Extraction after a `done` answer
+is server-side: it does not emit saved summaries over SSE. After Close, those rows are on the
+Memory page and from `GET /api/memories`.
 
 Nothing about that path belongs to the browser. An [Automator](#the-automator) prompt job calls the
 same `ask()` on a timer and files the same thread, which is why a scheduled answer looks exactly
-like one you asked for.
+like one you asked for. Prompt jobs skip memory.
 
 ### Why this shape
 
@@ -150,6 +158,81 @@ Redis is optional. If `REDIS_URL` is unreachable the service logs a warning and 
 disabled; `REDIS_DISABLED=1` skips the connection attempt entirely. SearxNG and every search key are
 optional too — a provider is skipped when it has no key, is disabled, or returns nothing, and the
 first provider that yields results wins.
+
+## Memory
+
+Libra keeps a small memory store in the same SQLite file as your threads: `$LIBRA_DATA_DIR/libra.db`.
+Each row is a title, a short body, and an embedding BLOB. Recall is in-process cosine search.
+Nothing is synced to an account or a cloud store.
+
+After a successful answer, Libra can save what is worth remembering. Later answers recall those
+items while they are written. Memory never classifies the question, never plans searches, never
+chooses widgets, and never leaves the host as a search query.
+
+### Automatic summaries
+
+Extraction runs only after the turn is stored as `done`. Stopped, failed, and given-up turns do
+not save. The light model may write at most three items. Each item is a short summary — a label
+such as `Reply language` and one or two sentences — not a transcript of the turn.
+
+Preferences and standing facts are in scope: reply language, tone, units, timezone, environment,
+tools, ongoing decisions, and an explicit “remember that …”. Trivia, one-off questions, web facts,
+the model’s own claims, temporary task context, and secret-like text are not. If the question or
+the answer looks like a credential, extraction saves nothing for that turn.
+
+A later turn that changes the same preference updates the existing row instead of adding a
+duplicate. Matching uses the extractor’s id, then a case-insensitive title, then a close embedding
+match. The row keeps the origin it was first saved with: a **Manual** fact stays Manual, an
+**Automatic** summary stays Automatic. New automatic rows are labelled Automatic. Pin, pause, and
+the row id stay as they were. A paused row stays paused after an automatic update and stays out of
+recall. Libra can still update a paused row when a later turn changes that preference.
+
+Automatic titles and bodies are truncated to 60 and 500 characters. Extraction failure, a timeout,
+or empty model output leaves the answer unchanged. Extraction runs on the server after the answer
+is stored and does not stream the saved summaries. The ask waits for extraction, up to about
+15 seconds, then sends Close. After that, **Memory** and `GET /api/memories` can show the new row.
+
+Turn **Memory** off in the composer, or turn **Use saved memory** off in **Settings → Answering**,
+and both recall and automatic saving pause. Asking about attached text documents pauses both as
+well: the composer shows **Memory paused**, and the API skips recall and extraction even if
+`use_memory` is omitted or `true`. Image-only turns keep the usual recall rule. A follow-up that
+only rewrites the previous answer does not recall memory. Automator prompt jobs do not use memory.
+
+**Local-only memory** is on by default. Automatic saving is skipped when the resolved light model
+(**Settings → Answering → Fast model**) is remote, including when an unset Fast model falls back
+to a remote answer model.
+
+### Manual Remember
+
+**Remember** on an answer, and the box on the Memory page, still save a Manual fact. Titles are at
+most 60 characters and content at most 500; a manual save rejects anything over those limits.
+Anything that looks like an API key, token, password, or similar secret is refused. Manual
+Remember still works when automatic saving is paused.
+
+### Recall
+
+While an answer or a discussion report is written, Libra recalls enabled memories: pinned items
+first, then the closest matches by cosine similarity, up to **Memories per answer** (1–10, default
+5). Recalled items appear in the sources rail as `[M1]`, `[M2]`, tagged automatic or manual, and
+the answer cites a memory it uses with that same tag. A recalled reply-language preference overrides
+the usual “answer in the question’s language” rule unless this request names another language.
+An unpinned preference that is unindexed, or that does not match this question, is not sent to the
+writer, so it does not change the reply language. Search-query language still follows the current
+question.
+
+Without an embedding model you can still save and pin; relevance recall needs embeddings. If
+local-only mode blocks a remote embedding model, the text is still saved with an empty embedding.
+Pick a local embedding model and **Re-index** to make those rows searchable. Recall is skipped
+when local-only mode is on and the embedding model or the answer model is remote.
+
+### Edit and clear
+
+**Memory** in the sidebar lists Automatic and Manual rows together. Filter by Automatic, Pinned,
+or Paused, or search the text. Pin, pause, edit, or delete a row. An edit keeps the original
+origin and uses the same 60/500 limits and secret refusal. **Clear all…** on that page, and
+**Delete saved memory** under **Settings → Threads & data**, delete every memory, including
+automatic summaries. Threads and uploaded files stay. Deleting a thread keeps its memories and
+drops the source link.
 
 ## The Automator
 
@@ -337,13 +420,18 @@ multi-user auth in front of it with a reverse proxy.
 
 | | |
 |---|---|
-| `POST /api/ask` | SSE stream. Body `{id, query, model, models:{answer,light,rerank}, depth:fast\|balance\|deep, mode:answer\|discussion, files:[id], message_history:[{role,content}], filters:{country,language,freshness,perplexity_site}, disabled_widgets:[]}`. `depth` defaults to balance, `mode` to answer. |
+| `POST /api/ask` | SSE stream. Body `{id, query, model, models:{answer,light,rerank}, depth:fast\|balance\|deep, mode:answer\|discussion, files:[id], message_history:[{role,content}], filters:{country,language,freshness,perplexity_site}, disabled_widgets:[], use_memory}`. `depth` defaults to balance, `mode` to answer. Omitted `use_memory` uses memory when **Use saved memory** is on; `false` skips recall and automatic saving for that turn. Attached text documents pause both even when `use_memory` is `true`. |
 | `GET /api/chats` · `POST /api/chats` | list / create. Each chat includes `status`, the phase of its latest answer |
 | `GET /api/chats/{id}` | `{chat, messages:[{id,role,content,blocks,files,status,error,model,elapsed_ms,created_at}]}` |
 | `PATCH /api/chats/{id}` | rename `{title, emoji}` · `DELETE` removes it |
 | `POST /api/chats/{id}/stop` | stop the answer in progress; the partial answer stays stored |
 | `POST /api/chats/{id}/location` | browser fix `{latitude, longitude, timezone, denied}` while an ask is waiting |
 | `POST /api/upload` | multipart `chatId` + `files[]` → `{files:[{id,name,chunks}]}` |
+| `GET /api/memories?q=&kind=&status=` | `{memories, stats}`. `kind` is `fact` or `auto`. `status` is `all` (or empty), `pinned`, `paused`, `active`, `unindexed`, or `stale` |
+| `POST /api/memories` | `{kind, title, content, pinned, source_chat_id, source_message_id}` → the saved row. Manual create accepts `fact` only. Title ≤ 60 characters, content ≤ 500; secrets are refused |
+| `GET /api/memories/{id}` · `PATCH /api/memories/{id}` · `DELETE /api/memories/{id}` | read / patch `{title, content, pinned, enabled}` / delete. PATCH keeps the original `kind` |
+| `DELETE /api/memories` | clear every memory, including automatic summaries → `{deleted}` |
+| `POST /api/memories/reindex` | rebuild empty or stale embeddings with the current embedding model → `{reindexed, updated, total}`. Refused when no embedding model is set, or when local-only memory is on and that model is remote |
 | `GET /api/search?q=&kind=web\|news\|images\|videos` | raw provider results (Redis cached) |
 | `GET /api/suggestions?q=` | search autocomplete |
 | `GET /api/discover?topic=tech\|finance\|art\|sports\|entertainment` | recent news for that topic; a story opens a thread that summarises its URL |
@@ -363,7 +451,8 @@ multi-user auth in front of it with a reverse proxy.
 SSE frames are `data: {...}` with `type`: `id` (chat id), `b` (block), `t` (reasoning delta),
 `a` (answer text delta), `loc` (ask the browser for a location; `precise: true` means coordinates),
 `c` (error), `e` (end). Blocks are `{type, message, data}` — `answered`, `widget`, `weather`,
-`stocks`, `calculation`, `time`, `research`, `references`, `images`, `videos`, `related`, `message`.
+`stocks`, `calculation`, `time`, `research`, `references`, `images`, `videos`, `related`, `memory`, `message`.
+A `memory` block lists the recalled items with `n`, `id`, `kind` (`fact` or `auto`), `title`, and `content`.
 
 Every `/api` route rejects with `401` when `LIBRA_AUTH_TOKEN` is set and the bearer token is
 missing or wrong.
@@ -386,6 +475,7 @@ src/
   blocks.rs          the block protocol streamed to the UI
   llm/               openai-compatible, anthropic, gemini; SSE + JSON extraction
   search/            provider trait + 7 providers + fallback router with Redis cache
+  memory.rs          extract short summaries, embed, recall; never used for search planning
   pipeline/          ask(): classify → widgets → plan → rounds → filter → rerank → read pages → answer (or report) → suggestions
   fetch.rs           read cited pages with Obscura, or a plain HTTP fetch when it is not installed
   automator/         cron schedules, the msb call that starts one microVM per run, run history, webhooks,
@@ -443,7 +533,8 @@ first window; the last URL is offered on the next start. Build with
 - **Currency rates are the ECB's daily reference set.** About 30 currencies from Frankfurter, with ExchangeRate-API as a fallback for the rest; a pair neither lists renders no widget. Rates update once a day and are cached for 6 hours.
 - **A discussion report is one pass per section.** The sections do not see each other's prose, only the outline, so a report reads as six good paragraphs rather than one argued piece. It also costs 4–6 answer-model calls instead of one.
 - **A stuck reasoner is cut off, not fixed.** If the answer model repeats itself while thinking, the stream is stopped after a few cycles and the turn reports it — an endless trace used to burn the whole context and save an empty answer. The light-model calls (plan, filter, rerank) are bounded by a token cap instead, so a loop there costs one slow round and falls back.
-- **Embedding search is brute-force cosine** over SQLite BLOBs. Fine up to a few thousand chunks.
+- **Embedding search is brute-force cosine** over SQLite BLOBs. Fine up to a few thousand chunks, and for the small memory store.
+- **Automatic memory depends on the light model.** A weak extractor can skip a preference or write a vague summary. Trivia and secrets are skipped by design; **Remember** still saves a Manual fact.
 - **Command jobs only run where `msb` does.** microsandbox is beta: it needs KVM on Linux and Apple Silicon on macOS, so a container running Libra wants `/dev/kvm` passed through to schedule anything. Without the binary a job records an error run that says so, rather than pretending it ran.
 - **A schedule comes back in the scheduler's own form.** You type `0 8 * * 1-5`; it is stored as `0 0 8 * * 2-6` — six fields, and weekdays counted the way the cron crate counts them, 1 = Sunday — and the job form shows the stored string. It round-trips, so editing a job never shifts the day again, but it is not what you typed.
 - **A prompt run reports failure at its deadline while the answer carries on.** The run is recorded as failed with what had arrived by then, and the thread finishes in the background, so a later look can show a complete answer under a failed run. That is deliberate: the alternative was losing the thread entirely.

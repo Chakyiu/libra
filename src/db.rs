@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use std::str::FromStr;
+use std::sync::Arc;
+use tokio::sync::{Mutex, MutexGuard};
 
 const MIGRATIONS: &[&str] = &[
     r#"
@@ -144,8 +146,7 @@ fn done_status() -> String {
     "done".into()
 }
 
-/// A durable user memory. Slice 1 writes only manual `fact` rows; the embedding stays
-/// in SQLite and is skipped during serialization so memory text never leaves the API by accident.
+/// A manual `fact` or an `auto` summary. Embeddings stay in SQLite, out of API responses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryRow {
     pub id: String,
@@ -170,6 +171,34 @@ pub struct MemoryRow {
     pub updated_at: String,
     #[serde(default)]
     pub last_recalled_at: String,
+}
+
+impl MemoryRow {
+    pub fn new(kind: &str, now: String) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            kind: kind.into(),
+            title: String::new(),
+            content: String::new(),
+            pinned: false,
+            enabled: true,
+            source_chat_id: String::new(),
+            source_message_id: String::new(),
+            embedding: Vec::new(),
+            embedding_model: String::new(),
+            created_at: now.clone(),
+            updated_at: now,
+            last_recalled_at: String::new(),
+        }
+    }
+}
+
+/// Text and the vector computed from it must change together.
+pub struct MemoryText {
+    pub title: String,
+    pub content: String,
+    pub embedding: Vec<f32>,
+    pub embedding_model: String,
 }
 
 fn fact_kind() -> String {
@@ -264,6 +293,8 @@ pub struct JobRun {
 pub struct Db {
     pool: SqlitePool,
     pub path: String,
+    // A user edit or clear must win over an in-flight turn working from an older snapshot.
+    memory_revision: Arc<Mutex<u64>>,
 }
 
 impl Db {
@@ -310,6 +341,7 @@ impl Db {
         Ok(Self {
             pool,
             path: path.to_string(),
+            memory_revision: Arc::default(),
         })
     }
 
@@ -407,7 +439,8 @@ impl Db {
             .bind(id)
             .execute(&self.pool)
             .await?;
-        sqlx::query("UPDATE memories SET source_chat_id = '', source_message_id = '' WHERE source_chat_id = ? AND kind = 'fact'")
+        let _edit = self.begin_memory_edit().await;
+        sqlx::query("UPDATE memories SET source_chat_id = '', source_message_id = '' WHERE source_chat_id = ? AND kind IN ('fact', 'auto')")
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -537,7 +570,7 @@ impl Db {
     }
 
     /// Update the in-progress answer. A later `write` cannot revive a turn already marked stopped,
-    /// and `done` / `error` cannot overwrite `stopped`.
+    /// and `done` / `error` cannot overwrite `stopped`. Returns whether the write landed.
     #[allow(clippy::too_many_arguments)]
     pub async fn write_turn(
         &self,
@@ -550,7 +583,7 @@ impl Db {
         model: &str,
         elapsed_ms: i64,
         now: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let blocks_json = serde_json::to_string(blocks)?;
         let res = sqlx::query(
             "UPDATE messages SET
@@ -587,7 +620,7 @@ impl Db {
                 .execute(&self.pool)
                 .await?;
         }
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     /// Mark every in-progress answer on this thread stopped. The Stop button calls this
@@ -780,7 +813,32 @@ impl Db {
 
     // --------------------------------------------------------------- memory
 
+    pub async fn memory_revision(&self) -> u64 {
+        *self.memory_revision.lock().await
+    }
+
+    async fn begin_memory_edit(&self) -> MutexGuard<'_, u64> {
+        let mut revision = self.memory_revision.lock().await;
+        *revision += 1;
+        revision
+    }
+
     pub async fn save_memory(&self, m: &MemoryRow) -> anyhow::Result<()> {
+        let _edit = self.begin_memory_edit().await;
+        self.write_memory(m).await
+    }
+
+    /// Answer turns already share a single model slot. Serialize just the write with
+    /// user actions, never the model calls, so a slow extraction cannot undo a clear.
+    pub async fn save_extracted_memory(&self, m: &MemoryRow, revision: u64) -> anyhow::Result<()> {
+        let current = self.memory_revision.lock().await;
+        if *current != revision {
+            return Ok(());
+        }
+        self.write_memory(m).await
+    }
+
+    async fn write_memory(&self, m: &MemoryRow) -> anyhow::Result<()> {
         sqlx::query(
             r#"INSERT INTO memories
                 (id, kind, title, content, pinned, enabled, source_chat_id, source_message_id,
@@ -800,11 +858,7 @@ impl Db {
         .bind(m.enabled)
         .bind(&m.source_chat_id)
         .bind(&m.source_message_id)
-        .bind(if m.embedding.is_empty() {
-            None
-        } else {
-            Some(encode_embedding(&m.embedding))
-        })
+        .bind(memory_blob(&m.embedding))
         .bind(&m.embedding_model)
         .bind(&m.created_at)
         .bind(&m.updated_at)
@@ -812,6 +866,69 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// An embedding call can outlive a clear, delete or edit. Only update the text
+    /// we actually read; leave unrelated changes (pin, pause, source links) alone.
+    pub async fn patch_memory(
+        &self,
+        original: &MemoryRow,
+        text: Option<MemoryText>,
+        pinned: Option<bool>,
+        enabled: Option<bool>,
+        now: &str,
+    ) -> anyhow::Result<Option<MemoryRow>> {
+        let _edit = self.begin_memory_edit().await;
+        let query = if let Some(text) = text {
+            sqlx::query(
+                "UPDATE memories SET title = ?, content = ?, embedding = ?, embedding_model = ?,
+                        pinned = COALESCE(?, pinned), enabled = COALESCE(?, enabled), updated_at = ?
+                 WHERE id = ? AND title = ? AND content = ? RETURNING *",
+            )
+            .bind(text.title)
+            .bind(text.content)
+            .bind(memory_blob(&text.embedding))
+            .bind(text.embedding_model)
+            .bind(pinned)
+            .bind(enabled)
+            .bind(now)
+            .bind(&original.id)
+            .bind(&original.title)
+            .bind(&original.content)
+        } else {
+            sqlx::query(
+                "UPDATE memories SET pinned = COALESCE(?, pinned), enabled = COALESCE(?, enabled),
+                        updated_at = ? WHERE id = ? RETURNING *",
+            )
+            .bind(pinned)
+            .bind(enabled)
+            .bind(now)
+            .bind(&original.id)
+        };
+        let row = query.fetch_optional(&self.pool).await?;
+        Ok(row.as_ref().map(memory_from_row))
+    }
+
+    pub async fn reindex_memory(
+        &self,
+        original: &MemoryRow,
+        embedding: &[f32],
+        model: &str,
+    ) -> anyhow::Result<bool> {
+        let _edit = self.begin_memory_edit().await;
+        let result = sqlx::query(
+            "UPDATE memories SET embedding = ?, embedding_model = ?
+             WHERE id = ? AND title = ? AND content = ? AND embedding_model = ?",
+        )
+        .bind(memory_blob(embedding))
+        .bind(model)
+        .bind(&original.id)
+        .bind(&original.title)
+        .bind(&original.content)
+        .bind(&original.embedding_model)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     pub async fn get_memory(&self, id: &str) -> anyhow::Result<Option<MemoryRow>> {
@@ -870,6 +987,7 @@ impl Db {
     }
 
     pub async fn delete_memory(&self, id: &str) -> anyhow::Result<bool> {
+        let _edit = self.begin_memory_edit().await;
         let res = sqlx::query("DELETE FROM memories WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
@@ -878,6 +996,7 @@ impl Db {
     }
 
     pub async fn clear_memories(&self) -> anyhow::Result<u64> {
+        let _edit = self.begin_memory_edit().await;
         let res = sqlx::query("DELETE FROM memories")
             .execute(&self.pool)
             .await?;
@@ -1158,6 +1277,10 @@ fn parse_json<T: for<'de> Deserialize<'de> + Default>(raw: String) -> T {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
+fn memory_blob(embedding: &[f32]) -> Option<Vec<u8>> {
+    (!embedding.is_empty()).then(|| encode_embedding(embedding))
+}
+
 fn encode_embedding(v: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len() * 4);
     for f in v {
@@ -1248,19 +1371,21 @@ mod tests {
         )
         .await
         .unwrap();
-        db.write_turn(
-            "c1",
-            &asst,
-            "full answer",
-            &[],
-            "done",
-            "",
-            "mock",
-            20,
-            "t8",
-        )
-        .await
-        .unwrap();
+        let written = db
+            .write_turn(
+                "c1",
+                &asst,
+                "full answer",
+                &[],
+                "done",
+                "",
+                "mock",
+                20,
+                "t8",
+            )
+            .await
+            .unwrap();
+        assert!(!written);
         let msgs = db.get_messages("c1").await.unwrap();
         let last = msgs.last().unwrap();
         assert_eq!(last.status, "stopped");
@@ -1311,6 +1436,59 @@ mod tests {
         assert_eq!(got.content, memory.content);
         assert_eq!(got.source_chat_id, "");
         assert_eq!(got.source_message_id, "");
+    }
+
+    #[tokio::test]
+    async fn memory_changes_win_over_in_flight_extraction() {
+        let db = fresh().await;
+        let mut summary = MemoryRow::new("auto", "t1".into());
+        summary.content = "Reply in English.".into();
+        let rev = db.memory_revision().await;
+        db.save_extracted_memory(&summary, rev).await.unwrap();
+        let mut edit = summary.clone();
+        edit.content = "Reply in Cantonese.".into();
+        db.save_memory(&edit).await.unwrap();
+        db.save_extracted_memory(&summary, rev).await.unwrap();
+        assert_eq!(
+            db.get_memory(&summary.id).await.unwrap().unwrap().content,
+            edit.content
+        );
+
+        let rev = db.memory_revision().await;
+        assert_eq!(db.clear_memories().await.unwrap(), 1);
+        db.save_extracted_memory(&summary, rev).await.unwrap();
+        assert!(db.get_memory(&summary.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn memory_reindex_preserves_controls_and_skips_changed_text() {
+        let db = fresh().await;
+        let mut original = MemoryRow::new("auto", "t1".into());
+        original.content = "Reply in English.".into();
+        db.save_memory(&original).await.unwrap();
+        db.patch_memory(&original, None, Some(true), Some(false), "t2")
+            .await
+            .unwrap();
+        assert!(db.reindex_memory(&original, &[1.0], "model").await.unwrap());
+        let indexed = db.get_memory(&original.id).await.unwrap().unwrap();
+        assert!(indexed.pinned && !indexed.enabled);
+        assert_eq!(indexed.updated_at, "t2");
+        assert_eq!(indexed.embedding, [1.0]);
+
+        let edited = MemoryText {
+            title: "Language".into(),
+            content: "Reply in Cantonese.".into(),
+            embedding: vec![0.5],
+            embedding_model: "model".into(),
+        };
+        db.patch_memory(&indexed, Some(edited), None, None, "t3")
+            .await
+            .unwrap();
+        assert!(!db.reindex_memory(&indexed, &[0.75], "other").await.unwrap());
+        let latest = db.get_memory(&original.id).await.unwrap().unwrap();
+        assert_eq!(latest.content, "Reply in Cantonese.");
+        assert_eq!(latest.embedding, [0.5]);
+        assert!(latest.pinned && !latest.enabled);
     }
 
     #[tokio::test]

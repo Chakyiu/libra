@@ -73,11 +73,11 @@ function MemoryCard({ memory, turnKey }: { memory: MemoryItem; turnKey: string }
     >
       <div className="source__top">
         <span className="source__n source__n--memory">M{memory.n}</span>
-        <h3 className="source__title">{memory.title || "Saved fact"}</h3>
+        <h3 className="source__title">{memory.title || "Saved memory"}</h3>
       </div>
       <p className="source__snip">{memory.content}</p>
       <div className="source__foot">
-        <span className="tag tag--memory">memory</span>
+        <span className="tag tag--memory">{memory.kind === "auto" ? "automatic" : "manual"}</span>
         <span className="source__domain">updated {shortDate(memory.updated_at)}</span>
       </div>
     </a>

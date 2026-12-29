@@ -16,6 +16,11 @@ export function isImageFile(file: File) {
   return file.type.startsWith("image/") || IMAGE.test(file.name);
 }
 
+/** The memory chip and the request must agree, including on the first ask from home. */
+export function hasSelectedDocument(files: FileRef[], selected: string[]) {
+  return files.some((f) => selected.includes(f.id) && !isImageRef(f));
+}
+
 /**
  * Files attached to a thread and which of them the next question is scoped to.
  * The server answers from the selected files instead of searching, so "Web" means "no files selected".
@@ -262,7 +267,7 @@ export default function Scope({ files, selected, onSelect, onAttach, uploading, 
   const depth = usePref("depth");
   const mode = usePref("mode");
   const memory = usePref("memory");
-  const documentMode = files.some((f) => selected.includes(f.id) && !isImageRef(f));
+  const documentMode = hasSelectedDocument(files, selected);
   const memoryOff = settings?.memoryEnabled === false;
   const toggle = (id: string) => onSelect(selected.includes(id) ? selected.filter((x) => x !== id) : [...selected, id]);
 
@@ -300,7 +305,13 @@ export default function Scope({ files, selected, onSelect, onAttach, uploading, 
           aria-pressed={memory && !documentMode && !memoryOff}
           onClick={() => setPref("memory", !memory)}
           disabled={disabled || documentMode || memoryOff}
-          title={memoryOff ? "Memory is off in Settings → Answering" : documentMode ? "Memory pauses while answering from attached text files" : "Include saved memory in answers"}
+          title={
+            memoryOff
+              ? "Memory is off in Settings → Answering"
+              : documentMode
+                ? "Automatic saving and recall pause when answering from attached documents"
+                : "Recall memories in answers and save short summaries afterward"
+          }
         >
           <i className="chip__led" />
           {documentMode ? "Memory paused" : "Memory"}
