@@ -1455,7 +1455,7 @@ mod tests {
     #[tokio::test]
     async fn provider_models_proxies_a_mocked_openai_list() {
         let base = serve_provider_models(
-            r#"{"object":"list","data":[{"id":"mock-chat"},{"id":"mock-embed"}]}"#,
+            r#"{"object":"list","data":[{"id":"mock-chat"},{"id":"mock-embed"},{"id":"vendor/42"}]}"#,
         )
         .await;
         let app = test_app(25).await;
@@ -1476,7 +1476,10 @@ mod tests {
             .await
             .unwrap();
         let value: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["models"], json!(["mock-chat", "mock-embed"]));
+        assert_eq!(
+            value,
+            json!({"models": ["mock-chat", "mock-embed", "vendor/42"]})
+        );
         let text = String::from_utf8_lossy(&bytes);
         assert!(
             !text.contains("secret-should-not-come-back"),
