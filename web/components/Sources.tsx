@@ -5,7 +5,7 @@ import type { SearchResult } from "@/lib/api";
 import { host, plural, shortDate } from "@/lib/format";
 import { hover, useLit } from "@/lib/lit";
 import { KIND_CLASS, KIND_LABEL, KIND_TAG, SourceKind, kindOf, kindsIn } from "@/lib/sources";
-import { MemoryItem, Turn, hasReferences, isStreaming, memoriesOf, sourcesOf } from "@/lib/turn";
+import { MemoryItem, Turn, hasReferences, isStreaming, memoriesOf, previewSourcesOf, retrievingStatus } from "@/lib/turn";
 
 export type KindFilter = SourceKind | "all" | "memory";
 export type SheetState = "closed" | "half" | "full";
@@ -117,20 +117,22 @@ type PanelProps = {
 
 /** Head + list for one turn's sources; the same object sits in the rail and in the narrow-window sheet. */
 export function SourcesPanel({ turn, index, total, kind, onKind, scrollRef, fileNames }: PanelProps) {
-  const sources = useMemo(() => sourcesOf(turn.blocks), [turn.blocks]);
+  const sources = useMemo(() => previewSourcesOf(turn.blocks), [turn.blocks]);
   const memories = useMemo(() => memoriesOf(turn.blocks), [turn.blocks]);
   const kinds = useMemo(() => kindsIn(sources.map((s) => s.url)), [sources]);
   const streaming = isStreaming(turn.phase);
   const retrieving = streaming && !hasReferences(turn.blocks);
+  const waiting = retrieving && sources.length === 0;
   const shown = kind === "memory" ? [] : sources.map((s, i) => ({ s, n: i + 1 })).filter(({ s }) => kind === "all" || kindOf(s.url) === kind);
   const shownMemories = kind === "all" || kind === "memory" ? memories : [];
+  const status = retrieving ? retrievingStatus(turn, sources.length) : plural(shown.length, "source");
 
   return (
     <>
       <div className="rail__head">
         <div className="rail__headline">
           <p className="kicker">Sources</p>
-          <span className="meta">{retrieving ? "retrieving…" : plural(shown.length, "source")}</span>
+          <span className="meta">{status}</span>
         </div>
         {total > 1 && (
           <p className="rail__for" title={turn.question}>
@@ -155,7 +157,7 @@ export function SourcesPanel({ turn, index, total, kind, onKind, scrollRef, file
       </div>
 
       <div className="rail__scroll" ref={scrollRef}>
-        {retrieving &&
+        {waiting &&
           [0, 1, 2, 3].map((i) => (
             <div className="skeleton" key={i}>
               <i />

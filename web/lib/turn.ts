@@ -84,6 +84,42 @@ export function sourcesOf(blocks: Block[]): SearchResult[] {
 
 export const hasReferences = (blocks: Block[]) => blocks.some((b) => b.type === "references");
 
+/** Latest retrieval snapshot, or the final citation list once `references` exists. */
+export function previewSourcesOf(blocks: Block[]): SearchResult[] {
+  if (hasReferences(blocks)) return sourcesOf(blocks);
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i];
+    if (block.type === "sources" && Array.isArray(block.data?.web)) return block.data.web;
+  }
+  return [];
+}
+
+/** Step named by the latest sources snapshot, else the research loop's current step. */
+export function previewStepOf(blocks: Block[]): string {
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i];
+    if (block.type === "sources" && typeof block.data?.step === "string" && block.data.step) {
+      return block.data.step;
+    }
+  }
+  return researchOf(blocks).step;
+}
+
+const STEP_VERB: Record<string, string> = {
+  search: "searching",
+  filter: "filtering",
+  rerank: "reranking",
+  read: "reading",
+};
+
+/** Rail header while a turn is still retrieving. */
+export function retrievingStatus(turn: Turn, count: number): string {
+  if (!isStreaming(turn.phase) || hasReferences(turn.blocks)) return "";
+  if (count <= 0) return "retrieving…";
+  const verb = STEP_VERB[previewStepOf(turn.blocks)] || (turn.phase === "read" ? "reading" : "searching");
+  return `${count} ${count === 1 ? "source" : "sources"} · ${verb}`;
+}
+
 export type MemoryItem = {
   n: number;
   id: string;

@@ -66,7 +66,7 @@ filter → rerank   the light model drops dead sources, the rerank model orders 
 answer            the answer model writes, citing [n] for every claim
   ↓               → a discussion report outlines 4–6 sections first, then writes them one by one
   ↓               → saved memories are recalled here, never during search planning
-references · images · videos · follow-up questions · recalled memories
+sources (live candidates) · references · images · videos · follow-up questions · recalled memories
   ↓
 extract           after a done answer, the light model may save or update short summaries
 ```
@@ -458,7 +458,8 @@ multi-user auth in front of it with a reverse proxy.
 SSE frames are `data: {...}` with `type`: `id` (chat id), `b` (block), `t` (reasoning delta),
 `a` (answer text delta), `loc` (ask the browser for a location; `precise: true` means coordinates),
 `c` (error), `e` (end). Blocks are `{type, message, data}` — `answered`, `widget`, `weather`,
-`stocks`, `calculation`, `time`, `research`, `references`, `images`, `videos`, `related`, `memory`, `message`.
+`stocks`, `calculation`, `time`, `research`, `sources`, `references`, `images`, `videos`, `related`, `memory`, `message`.
+A `sources` block is the candidate list so far (`data.web`, plus `data.step`: `search`, `filter`, `rerank`, or `read`). The sources rail uses the latest snapshot while retrieval is running. The later `references` block is the citation list.
 A `memory` block lists the recalled items with `n`, `id`, `kind` (`fact` or `auto`), `title`, and `content`.
 
 Every `/api` route rejects with `401` when `LIBRA_AUTH_TOKEN` is set and the bearer token is

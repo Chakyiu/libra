@@ -27,6 +27,8 @@ const MIN_BODY: usize = 40;
 const DOCUMENT_CHARS: usize = 500;
 const MAX_USER_URLS: usize = 4;
 const PARALLEL: usize = 4;
+/// How many pages one retrieval batch reads at once.
+pub const READ_BATCH: usize = PARALLEL;
 const HTTP_BYTES: usize = 1_500_000;
 const OBSCURA_BYTES: usize = 96 * 1024;
 
@@ -114,40 +116,20 @@ pub fn plan_reads(user_urls: &[String], results: &[SearchResult], budget: usize)
     out
 }
 
-/// Fetch `plan_reads` and attach the text to the matching source. Links from the
-/// question that were not in the search results are added at the front.
-pub async fn enrich(
-    cfg: &Config,
-    user_urls: &[String],
-    results: Vec<SearchResult>,
-    budget: usize,
-    cancel: &AtomicBool,
-) -> Vec<SearchResult> {
-    if !cfg.read_pages {
-        return results;
+/// Read one batch of URLs together. Failed pages are omitted.
+pub async fn read_url_batch(cfg: &Config, urls: &[String], cancel: &AtomicBool) -> Vec<PageBody> {
+    if cancel.load(Ordering::Relaxed) || urls.is_empty() {
+        return Vec::new();
     }
-    let targets = plan_reads(user_urls, &results, budget);
-    if targets.is_empty() {
-        return results;
-    }
-    let mut pages = Vec::with_capacity(targets.len());
-    for chunk in targets.chunks(PARALLEL) {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let batch = chunk
-            .iter()
-            .map(|url| read_one(cfg, url, cancel))
-            .collect::<Vec<_>>();
-        for page in futures_util::future::join_all(batch)
-            .await
-            .into_iter()
-            .flatten()
-        {
-            pages.push(page);
-        }
-    }
-    apply_pages(results, user_urls, &pages)
+    let batch = urls
+        .iter()
+        .map(|url| read_one(cfg, url, cancel))
+        .collect::<Vec<_>>();
+    futures_util::future::join_all(batch)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 pub fn apply_pages(
