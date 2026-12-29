@@ -95,58 +95,6 @@ pub fn looks_like_secret(text: &str) -> bool {
         .any(|re| re.is_match(text))
 }
 
-fn model_is_local(cfg: &Config, http: &Client, reference: &str) -> bool {
-    if reference.trim().is_empty() {
-        return true;
-    }
-    llm::resolve_chat(cfg, http, reference)
-        .map(|llm| host_is_local(&llm.base_url))
-        .unwrap_or(false)
-}
-
-fn host_is_local(base_url: &str) -> bool {
-    let raw = if base_url.contains("://") {
-        base_url.to_string()
-    } else {
-        format!("http://{base_url}")
-    };
-    let Ok(url) = url::Url::parse(&raw) else {
-        return false;
-    };
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    if host == "localhost"
-        || host.ends_with(".localhost")
-        || host == "host.docker.internal"
-        || host.ends_with(".local")
-        || host.ends_with(".lan")
-        || host.ends_with(".internal")
-    {
-        return true;
-    }
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => {
-            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
-        }
-        Ok(std::net::IpAddr::V6(ip)) => {
-            let first = ip.segments()[0];
-            ip.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
-        }
-        Err(_) => false,
-    }
-}
-
-pub fn embedding_remote(cfg: &Config, http: &Client) -> bool {
-    cfg.memory_local_only && !model_is_local(cfg, http, &cfg.default_embedding_model)
-}
-
-pub fn remote_blocked(cfg: &Config, http: &Client, answer_model: &str) -> bool {
-    embedding_remote(cfg, http)
-        || (cfg.memory_local_only && !model_is_local(cfg, http, answer_model))
-}
-
 pub async fn embed_memory(
     cfg: &Config,
     http: &Client,
@@ -154,9 +102,6 @@ pub async fn embed_memory(
     content: &str,
 ) -> Result<(Vec<f32>, String), LibraError> {
     if cfg.default_embedding_model.trim().is_empty() {
-        return Ok((Vec::new(), String::new()));
-    }
-    if cfg.memory_local_only && !model_is_local(cfg, http, &cfg.default_embedding_model) {
         return Ok((Vec::new(), String::new()));
     }
     let text = if title.is_empty() {
@@ -227,8 +172,7 @@ fn semantic_match(rows: &[MemoryRow], embedding: &[f32], model: &str) -> Option<
         .map(|(i, _)| i)
 }
 
-/// Ask the resolved light model only after the answer is stored. Its actual host matters:
-/// an unset light model can fall back to the answer model, including a remote one.
+/// Ask the resolved light model only after the answer is stored.
 pub async fn extract(
     db: &Db,
     cfg: &Config,
@@ -236,7 +180,6 @@ pub async fn extract(
     turn: CompletedTurn<'_>,
 ) -> anyhow::Result<()> {
     if !cfg.memory_enabled
-        || (cfg.memory_local_only && !host_is_local(&light.base_url))
         || turn.answer.trim().is_empty()
         || looks_like_secret(turn.query)
         || looks_like_secret(turn.answer)
@@ -302,13 +245,7 @@ pub async fn extract(
     Ok(())
 }
 
-pub async fn recall(
-    db: &Arc<Db>,
-    cfg: &Config,
-    http: &Client,
-    query: &str,
-    answer_model: &str,
-) -> Recall {
+pub async fn recall(db: &Arc<Db>, cfg: &Config, http: &Client, query: &str) -> Recall {
     let rows = match db.enabled_memories().await {
         Ok(rows) => rows,
         Err(e) => {
@@ -321,12 +258,6 @@ pub async fn recall(
     };
     if rows.is_empty() {
         return Recall::default();
-    }
-    if remote_blocked(cfg, http, answer_model) {
-        return Recall {
-            hits: vec![],
-            skipped: Some("local_only"),
-        };
     }
 
     let pinned: Vec<MemoryRow> = rows.iter().filter(|m| m.pinned).cloned().collect();
@@ -514,75 +445,38 @@ mod tests {
         assert_eq!(semantic_match(&rows, &[], "active"), None);
     }
 
-    fn memory_test_config() -> Config {
+    #[tokio::test]
+    async fn configured_embedding_model_is_used_for_memory() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let body = r#"{"data":[{"embedding":[0.25,0.75]}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
+        });
+
         let mut cfg = Config::defaults(&std::path::PathBuf::from("/tmp/libra-test"));
         cfg.memory_local_only = true;
-        cfg.providers = vec![
-            crate::config::Provider {
-                id: "embedding".into(),
-                name: "Local embeddings".into(),
-                kind: crate::config::ProviderKind::OpenAiCompatible,
-                base_url: "http://127.0.0.1:1234/v1".into(),
-                api_key: String::new(),
-                models: vec![],
-                embedding_models: vec!["embeddinggemma-300m-qat-GGUF".into()],
-            },
-            crate::config::Provider {
-                id: "openai".into(),
-                name: "OpenAI".into(),
-                kind: crate::config::ProviderKind::OpenAi,
-                base_url: "https://api.openai.com/v1".into(),
-                api_key: String::new(),
-                models: vec!["gpt-4.1-mini".into()],
-                embedding_models: vec![],
-            },
-        ];
+        cfg.providers = vec![crate::config::Provider {
+            id: "embedding".into(),
+            name: "Chosen embeddings".into(),
+            kind: crate::config::ProviderKind::OpenAiCompatible,
+            base_url: format!("http://{addr}/v1"),
+            api_key: String::new(),
+            models: vec![],
+            embedding_models: vec!["embeddinggemma-300m-qat-GGUF".into()],
+        }];
         cfg.default_embedding_model = "embedding/embeddinggemma-300m-qat-GGUF".into();
-        cfg.default_model = "openai/gpt-4.1-mini".into();
-        cfg
-    }
-
-    #[test]
-    fn local_gguf_embedding_is_not_remote_when_answer_is_remote() {
-        let cfg = memory_test_config();
-        let http = Client::new();
-        assert!(!embedding_remote(&cfg, &http));
-        assert!(remote_blocked(&cfg, &http, &cfg.default_model));
-    }
-
-    #[tokio::test]
-    async fn local_only_skips_remote_extraction_and_embedding_independently() {
-        let mut cfg = memory_test_config();
-        cfg.providers[1].base_url = "https://remote.invalid/v1".into();
-        let http = Client::new();
-        let db = Db::connect("sqlite::memory:").await.unwrap();
-        let remote = llm::resolve_chat(&cfg, &http, &cfg.default_model).unwrap();
-        let turn = CompletedTurn {
-            chat_id: "c",
-            message_id: "a",
-            query: "I prefer concise answers.",
-            answer: "Sure.",
-            memory_revision: db.memory_revision().await,
-        };
-        extract(&db, &cfg, &remote, turn).await.unwrap();
-        cfg.default_embedding_model = cfg.default_model.clone();
-        let (embedding, model) = embed_memory(&cfg, &http, "Tone", "Be concise.")
+        let (embedding, model) = embed_memory(&cfg, &Client::new(), "Language", "Chinese")
             .await
             .unwrap();
-        assert!(embedding.is_empty() && model.is_empty());
-    }
-
-    #[test]
-    fn local_host_detection_covers_loopback_and_lan() {
-        for url in [
-            "http://127.0.0.1:11434/v1",
-            "http://localhost:11434",
-            "http://192.168.1.20:8080",
-            "http://[::1]:11434",
-            "http://nas.local",
-        ] {
-            assert!(host_is_local(url), "{url}");
-        }
-        assert!(!host_is_local("https://api.openai.com/v1"));
+        assert_eq!(embedding, vec![0.25, 0.75]);
+        assert_eq!(model, "embedding/embeddinggemma-300m-qat-GGUF");
     }
 }

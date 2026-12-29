@@ -512,12 +512,6 @@ function AnsweringPanel({ s, set, onAddProvider }: { s: Settings; set: SetField;
       >
         <Switch checked={s.memoryEnabled !== false} onChange={(v) => set("memoryEnabled", v)} label="Use saved memory" />
       </Row>
-      <Row
-        label="Local-only memory"
-        help="When on, Libra skips automatic saving if the fast model is remote and skips recall if the embedding or answer model is remote. When off, those providers may receive saved memories."
-      >
-        <Switch checked={s.memoryLocalOnly !== false} onChange={(v) => set("memoryLocalOnly", v)} label="Local-only memory" />
-      </Row>
       <Row label="Memories per answer" help={`How many relevant memories an answer can use. ${s.memoryLimit ?? 5} currently.`}>
         <input type="range" min={1} max={10} value={s.memoryLimit ?? 5} onChange={(e) => set("memoryLimit", Number(e.target.value))} aria-label="Memories per answer" />
       </Row>
