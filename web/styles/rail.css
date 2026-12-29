@@ -226,8 +226,6 @@
 .sheet .source.is-lit { background: var(--sunken); }
 
 
-.rail__section { margin-bottom:16px; }
-.rail__section-title { margin:0 0 8px; color:var(--muted); font-size:11px; font-weight:650; letter-spacing:.08em; text-transform:uppercase; }
-.source--memory { border-style:dashed; }
+.rail__section-title { margin:0 0 8px; padding:0 18px; color:var(--muted); font-size:11px; font-weight:650; letter-spacing:.08em; text-transform:uppercase; }
 .source__n--memory { font-family:var(--font-mono); font-size:11px; }
 .tag--memory { color:var(--accent); border-color:color-mix(in oklch, var(--accent) 35%, var(--border)); }
