@@ -692,6 +692,27 @@ impl Pipeline {
         Self::emit(tx, Event::Block(block));
     }
 
+    /// Stream the current candidate list without treating it as the citation block.
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_sources(
+        &self,
+        turn: &LiveTurn,
+        answer: &str,
+        blocks: &mut Vec<Block>,
+        tx: &UnboundedSender<Event>,
+        results: &[SearchResult],
+        step: &str,
+        phase: &str,
+    ) {
+        if results.is_empty() {
+            return;
+        }
+        let block = Block::sources(results.to_vec(), step);
+        blocks.push(block.clone());
+        Self::emit_block(tx, block);
+        self.checkpoint(turn, answer, blocks, phase, "").await;
+    }
+
     /// Persist the answer so far. Return false on failure or a racing stop.
     async fn checkpoint(
         &self,
@@ -1292,6 +1313,21 @@ impl Pipeline {
 
         // 6. The fast model drops sources that cannot help. The rerank model then orders what remains.
         let mut candidates = dedupe(web.results, news.results);
+        if run_search {
+            self.publish_sources(
+                &turn,
+                &answer,
+                &mut blocks,
+                &tx,
+                &candidates,
+                "search",
+                "search",
+            )
+            .await;
+            if self.halt(&turn, &answer, &blocks, &tx).await {
+                return;
+            }
+        }
         if document_context.is_none() && cls.need_web_search && candidates.len() > 3 {
             let note = Block::research(
                 depth.as_str(),
@@ -1317,6 +1353,16 @@ impl Pipeline {
                 Ok(kept) => kept,
                 Err(_) => return self.give_up(&turn, &answer, &blocks, &tx).await,
             };
+            self.publish_sources(
+                &turn,
+                &answer,
+                &mut blocks,
+                &tx,
+                &candidates,
+                "filter",
+                "search",
+            )
+            .await;
             if self.halt(&turn, &answer, &blocks, &tx).await {
                 return;
             }
@@ -1351,6 +1397,21 @@ impl Pipeline {
             }
         }
         candidates.truncate(cfg.rerank_limit);
+        if run_search {
+            self.publish_sources(
+                &turn,
+                &answer,
+                &mut blocks,
+                &tx,
+                &candidates,
+                "rerank",
+                "search",
+            )
+            .await;
+            if self.halt(&turn, &answer, &blocks, &tx).await {
+                return;
+            }
+        }
 
         // Search returns snippets. Read the question's own links and the sources
         // that survived reranking so the answer is written from the page.
@@ -1373,16 +1434,37 @@ impl Pipeline {
                     return;
                 }
                 let cancel = turn.cancel.token();
-                candidates = match cut(
-                    &turn.cancel,
-                    &tx,
-                    crate::fetch::enrich(&cfg, &user_urls, candidates, budget, &cancel),
-                )
-                .await
-                {
-                    Ok(read) => read,
-                    Err(_) => return self.give_up(&turn, &answer, &blocks, &tx).await,
-                };
+                let targets = crate::fetch::plan_reads(&user_urls, &candidates, budget);
+                let mut pages = Vec::new();
+                for chunk in targets.chunks(crate::fetch::READ_BATCH) {
+                    let batch = match cut(
+                        &turn.cancel,
+                        &tx,
+                        crate::fetch::read_url_batch(&cfg, chunk, &cancel),
+                    )
+                    .await
+                    {
+                        Ok(found) => found,
+                        Err(_) => return self.give_up(&turn, &answer, &blocks, &tx).await,
+                    };
+                    pages.extend(batch);
+                    let snapshot =
+                        crate::fetch::apply_pages(candidates.clone(), &user_urls, &pages);
+                    self.publish_sources(
+                        &turn,
+                        &answer,
+                        &mut blocks,
+                        &tx,
+                        &snapshot,
+                        "read",
+                        "read",
+                    )
+                    .await;
+                    if self.halt(&turn, &answer, &blocks, &tx).await {
+                        return;
+                    }
+                }
+                candidates = crate::fetch::apply_pages(candidates, &user_urls, &pages);
                 if self.halt(&turn, &answer, &blocks, &tx).await {
                     return;
                 }
@@ -2243,6 +2325,9 @@ impl Pipeline {
                 let res = self.search.run(SearchKind::Web, &mut base).await;
                 buckets.push(res.results);
                 asked.push(q.clone());
+                let snapshot = merge_buckets(&buckets);
+                self.publish_sources(turn, "", blocks, tx, &snapshot, "search", "search")
+                    .await;
             }
         }
 

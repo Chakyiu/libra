@@ -1482,6 +1482,184 @@ mod tests {
         );
     }
 
+    fn sse_blocks(stream: &str) -> Vec<Value> {
+        stream
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|payload| serde_json::from_str::<Value>(payload).ok())
+            .filter(|event| event["type"] == "b")
+            .map(|event| event["block"].clone())
+            .collect()
+    }
+
+    fn source_titles(block: &Value) -> Vec<String> {
+        block["data"]["web"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|hit| hit["title"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn web_search_streams_source_snapshots_before_references() {
+        let (app, model) = local_model_app().await;
+        let search = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let search_addr = search.local_addr().unwrap();
+        let hits = json!({
+            "results": [
+                {"title": "Alpha", "url": "https://example.com/a", "content": "alpha"},
+                {"title": "Beta", "url": "https://example.com/b", "content": "beta"},
+                {"title": "Gamma", "url": "https://example.com/c", "content": "gamma"},
+                {"title": "Delta", "url": "https://example.com/d", "content": "delta"}
+            ]
+        });
+        let search_app = Router::new().route(
+            "/search",
+            get(move || {
+                let hits = hits.clone();
+                async move { Json(hits) }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(search, search_app).await.unwrap() });
+
+        let chat = |Json(req): Json<Value>| async move {
+            let system = req["messages"][0]["content"].as_str().unwrap_or("");
+            let user = req["messages"]
+                .as_array()
+                .and_then(|m| m.last())
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("");
+            let content = if system.contains("categorizing user questions") {
+                json!({
+                    "type": "normal",
+                    "need_web_search": true,
+                    "needs_image_results": false,
+                    "needs_video_results": false
+                })
+                .to_string()
+            } else if system.contains("widget selection") {
+                json!({"widgets": [], "needs_location": false}).to_string()
+            } else if system.contains("plan web searches") {
+                if user.contains("Round 2") {
+                    json!({"queries": [], "enough": true, "note": "enough"}).to_string()
+                } else {
+                    json!({"queries": ["balance search"], "enough": false, "note": "look it up"})
+                        .to_string()
+                }
+            } else if system.contains("drop search results") {
+                json!({"keep": [1, 2, 3]}).to_string()
+            } else if system.contains("relevance judge") {
+                json!({"selected": [3, 1, 2]}).to_string()
+            } else if system.contains("short, descriptive titles") {
+                json!({"title": "Balance search", "emoji": "🔎"}).to_string()
+            } else {
+                json!({"questions": []}).to_string()
+            };
+            if req["stream"] == true {
+                let payload = if system.contains("plan web searches")
+                    || system.contains("drop search results")
+                    || system.contains("relevance judge")
+                {
+                    content
+                } else {
+                    "Cited sources.".into()
+                };
+                let delta = json!({"choices":[{"delta":{"content": payload}}]});
+                format!("data: {delta}\n\ndata: [DONE]\n\n").into_response()
+            } else {
+                Json(json!({"choices":[{"message":{"content": content}}]})).into_response()
+            }
+        };
+        let provider = Router::new().route("/v1/chat/completions", post(chat));
+        tokio::spawn(async move { axum::serve(model, provider).await.unwrap() });
+
+        let mut cfg = (*app.settings.get()).clone();
+        cfg.searxng_url = format!("http://{search_addr}");
+        cfg.search_order_web = vec!["searxng".into()];
+        cfg.search_order_news = vec!["searxng".into()];
+        cfg.enable_fresh_search = false;
+        cfg.enable_image_search = false;
+        cfg.enable_video_search = false;
+        cfg.read_pages = false;
+        cfg.memory_enabled = false;
+        cfg.search_cache_ttl_secs = 0;
+        app.settings.set(cfg);
+
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/ask")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"id":"search-live", "query":"What is a balance search?", "depth":"balance", "use_memory": false})
+                    .to_string(),
+            ))
+            .unwrap();
+        let res = router(app.clone()).oneshot(req).await.unwrap();
+        let body = axum::body::to_bytes(res.into_body(), 256 * 1024)
+            .await
+            .unwrap();
+        let stream = String::from_utf8(body.to_vec()).unwrap();
+        assert!(stream.contains(r#""type":"e""#), "{stream}");
+
+        let blocks = sse_blocks(&stream);
+        let sources_at = blocks
+            .iter()
+            .position(|b| b["type"] == "sources")
+            .expect("a sources snapshot should stream during retrieval");
+        let refs_at = blocks
+            .iter()
+            .position(|b| b["type"] == "references")
+            .expect("the final references block must still be emitted");
+        assert!(
+            sources_at < refs_at,
+            "preview must arrive before references: {blocks:?}"
+        );
+        let first = source_titles(&blocks[sources_at]);
+        assert!(
+            first.iter().any(|title| title == "Alpha"),
+            "first snapshot should carry search hits: {first:?}"
+        );
+        let filtered = blocks
+            .iter()
+            .find(|b| b["type"] == "sources" && b["data"]["step"] == "filter")
+            .map(source_titles)
+            .expect("filter should replace the candidate list");
+        assert_eq!(filtered, vec!["Alpha", "Beta", "Gamma"]);
+        let ranked = blocks
+            .iter()
+            .rev()
+            .find(|b| b["type"] == "sources" && b["data"]["step"] == "rerank")
+            .map(source_titles)
+            .expect("rerank should stream the ordered list before reading");
+        assert_eq!(ranked, vec!["Gamma", "Alpha", "Beta"]);
+        let refs = source_titles(&blocks[refs_at]);
+        assert_eq!(refs, ranked);
+
+        let stored = app.db.get_messages("search-live").await.unwrap();
+        let assistant = stored.iter().find(|m| m.role == "assistant").unwrap();
+        let stored_types: Vec<_> = assistant
+            .blocks
+            .iter()
+            .map(|b| match b.block_type {
+                crate::blocks::BlockType::Sources => "sources",
+                crate::blocks::BlockType::References => "references",
+                _ => "other",
+            })
+            .collect();
+        assert!(stored_types.contains(&"sources"), "{stored_types:?}");
+        assert!(stored_types.contains(&"references"), "{stored_types:?}");
+        let stored_refs = assistant
+            .blocks
+            .iter()
+            .find(|b| b.block_type == crate::blocks::BlockType::References)
+            .unwrap();
+        assert_eq!(
+            source_titles(&stored_refs.to_value()),
+            vec!["Gamma", "Alpha", "Beta"]
+        );
+    }
+
     #[tokio::test]
     async fn provider_models_rejects_anthropic() {
         let app = test_app(25).await;

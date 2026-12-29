@@ -19,7 +19,7 @@ import { flash, hover } from "@/lib/lit";
 import { getPref, useMedia, usePref } from "@/lib/prefs";
 import { adoptHistory, getRun, startRun, stopRun, subscribeRun } from "@/lib/runs";
 import { kindOf } from "@/lib/sources";
-import { Turn, fromMessages, hasReferences, isStreaming, sourcesOf } from "@/lib/turn";
+import { Turn, fromMessages, hasReferences, isStreaming, previewSourcesOf, sourcesOf } from "@/lib/turn";
 
 /** A run still in this tab can be ahead of the last row written to SQLite. */
 function keepLocal(local: Turn[], server: Turn[]) {
@@ -473,7 +473,7 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
   const questions = turns.map((t) => t.question).join("\n");
   const asked = useMemo(() => new Set(questions.split("\n").map(sameQuestionKey)), [questions]);
   const current = turns[Math.min(active, turns.length - 1)];
-  const sourceCount = current ? sourcesOf(current.blocks).length : 0;
+  const previewCount = current ? previewSourcesOf(current.blocks).length : 0;
   const retrieving = !!current && isStreaming(current.phase) && !hasReferences(current.blocks);
   const showRail = !narrow && railOpen && !!current;
 
@@ -561,7 +561,7 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
             pill={
               narrow && current && sheet === "closed" ? (
                 <button type="button" className="sources-pill" onClick={() => setSheet("half")}>
-                  Sources <b>{retrieving ? "…" : sourceCount}</b>
+                  Sources <b>{retrieving && previewCount === 0 ? "…" : previewCount}</b>
                   <ChevronUpIcon />
                 </button>
               ) : null

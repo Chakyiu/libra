@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 #[serde(rename_all = "snake_case")]
 pub enum BlockType {
     References,
+    /// In-progress candidate list. Replaced by `references` when retrieval finishes.
+    Sources,
     Related,
     Images,
     Videos,
@@ -45,6 +47,16 @@ impl Block {
             block_type: BlockType::References,
             message: "references".into(),
             data: Some(json!({ "web": results })),
+            extra: None,
+        }
+    }
+
+    /// Current retrieval candidates. `step` is search, filter, rerank, or read.
+    pub fn sources(results: Vec<SearchResult>, step: &str) -> Self {
+        Self {
+            block_type: BlockType::Sources,
+            message: "sources".into(),
+            data: Some(json!({ "web": results, "step": step })),
             extra: None,
         }
     }
