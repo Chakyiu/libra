@@ -139,6 +139,8 @@ function Actions({ turn, sources, chatId }: { turn: Turn; sources: SearchResult[
       </button>
       <button
         className="btn btn--quiet"
+        title="Save a fact manually"
+        aria-expanded={remembering}
         onClick={() => {
           const selected = window.getSelection()?.toString().trim() ?? "";
           if (selected) setFact(selected.slice(0, 500));
@@ -157,13 +159,13 @@ function Actions({ turn, sources, chatId }: { turn: Turn; sources: SearchResult[
         >
           <label>
             Title
-            <input value={title} maxLength={60} onChange={(e) => setTitle(e.target.value)} placeholder="Short label" />
+            <input type="text" value={title} maxLength={60} onChange={(e) => setTitle(e.target.value)} placeholder="Short label" />
           </label>
           <label>
             Fact
-            <textarea value={fact} maxLength={500} rows={3} onChange={(e) => setFact(e.target.value)} placeholder="Write the exact fact to remember" autoFocus />
+            <textarea className="field" value={fact} maxLength={500} rows={3} onChange={(e) => setFact(e.target.value)} placeholder="Write the exact fact to remember" autoFocus />
           </label>
-          {memoryError && <p className="remember-pop__error">{memoryError}</p>}
+          {memoryError && <p className="remember-pop__error" role="alert">{memoryError}</p>}
           <div>
             <button type="button" className="btn btn--quiet" onClick={() => setRemembering(false)}>Cancel</button>
             <button type="button" className="btn btn--primary" onClick={remember} disabled={!fact.trim()}>Save memory</button>
@@ -253,7 +255,7 @@ function TurnView({ turn, chatId, index, last, busy, fileNames, fileRefs, asked,
             {!streaming && turn.phase !== "error" && (
               <>
                 {!docs && hasReferences(turn.blocks) && <span className="meta">{plural(sources.length, "source")}</span>}
-                {memories.length > 0 && <span className="meta">{plural(memories.length, "memory", "memories")}</span>}
+                {memories.length > 0 && <span className="meta">{plural(memories.length, "memory", "memories")} recalled</span>}
                 {stats.elapsedMs != null && (
                   <span className="meta">
                     {seconds(stats.elapsedMs)}
@@ -271,8 +273,8 @@ function TurnView({ turn, chatId, index, last, busy, fileNames, fileRefs, asked,
                     </span>
                   )
                 )}
-                {stats.memorySkipped === "local_only" && <span className="meta">memory paused — remote model</span>}
-                {stats.memorySkipped === "embedding_unavailable" && memories.length === 0 && <span className="meta">memory unavailable</span>}
+                {stats.memorySkipped === "local_only" && <span className="meta">recall paused — remote model</span>}
+                {stats.memorySkipped === "embedding_unavailable" && memories.length === 0 && <span className="meta">memory recall unavailable</span>}
                 {turn.phase === "stopped" && <span className="meta">stopped early</span>}
               </>
             )}

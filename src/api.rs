@@ -1,6 +1,6 @@
 //! HTTP surface: JSON in, SSE out. One endpoint per frontend feature.
 
-use crate::db::{Job, MemoryRow};
+use crate::db::{Job, MemoryRow, MemoryText};
 use crate::error::{LibraError, LibraResult};
 use crate::pipeline::{AskRequest, GeoFix};
 use crate::search::types::{SearchKind, SearchQuery};
@@ -300,21 +300,15 @@ async fn create_memory(
     let (title, content) = crate::memory::validate_fact(&body.kind, &body.title, &body.content)?;
     let (embedding, embedding_model) =
         crate::memory::embed_memory(&cfg, &app.http, &title, &content).await?;
-    let now = cfg.now();
     let memory = MemoryRow {
-        id: uuid::Uuid::new_v4().to_string(),
-        kind: "fact".into(),
         title,
         content,
         pinned: body.pinned,
-        enabled: true,
         source_chat_id: body.source_chat_id,
         source_message_id: body.source_message_id,
         embedding,
         embedding_model,
-        created_at: now.clone(),
-        updated_at: now,
-        last_recalled_at: String::new(),
+        ..MemoryRow::new("fact", cfg.now())
     };
     app.db.save_memory(&memory).await?;
     Ok(Json(json!(memory)))
@@ -333,31 +327,43 @@ async fn update_memory(
     Path(id): Path<String>,
     Json(patch): Json<MemoryPatch>,
 ) -> LibraResult<Json<Value>> {
-    let Some(mut memory) = app.db.get_memory(&id).await? else {
+    let Some(memory) = app.db.get_memory(&id).await? else {
         return Err(LibraError::NotFound(format!("memory {id}")));
     };
-    let title = patch.title.unwrap_or(memory.title.clone());
-    let content = patch.content.unwrap_or(memory.content.clone());
-    let (title, content) = crate::memory::validate_fact(&memory.kind, &title, &content)?;
-    let text_changed = title != memory.title || content != memory.content;
-    if text_changed {
+    let (title, content) = crate::memory::validate_text(
+        patch.title.as_deref().unwrap_or(&memory.title),
+        patch.content.as_deref().unwrap_or(&memory.content),
+    )?;
+    let text = if title != memory.title || content != memory.content {
         let cfg = app.settings.get();
         let (embedding, embedding_model) =
             crate::memory::embed_memory(&cfg, &app.http, &title, &content).await?;
-        memory.embedding = embedding;
-        memory.embedding_model = embedding_model;
+        Some(MemoryText {
+            title,
+            content,
+            embedding,
+            embedding_model,
+        })
+    } else {
+        None
+    };
+    let updated = app
+        .db
+        .patch_memory(
+            &memory,
+            text,
+            patch.pinned,
+            patch.enabled,
+            &app.settings.get().now(),
+        )
+        .await?;
+    match updated {
+        Some(row) => Ok(Json(json!(row))),
+        None if app.db.get_memory(&id).await?.is_some() => Err(LibraError::BadRequest(
+            "This memory changed while you were editing. Reload and try again.".into(),
+        )),
+        None => Err(LibraError::NotFound(format!("memory {id}"))),
     }
-    memory.title = title;
-    memory.content = content;
-    if let Some(pinned) = patch.pinned {
-        memory.pinned = pinned;
-    }
-    if let Some(enabled) = patch.enabled {
-        memory.enabled = enabled;
-    }
-    memory.updated_at = app.settings.get().now();
-    app.db.save_memory(&memory).await?;
-    Ok(Json(json!(memory)))
 }
 
 async fn get_memory(
@@ -407,13 +413,12 @@ async fn reindex_memories(State(app): State<Arc<App>>) -> LibraResult<Json<Value
         .collect();
     let total = targets.len();
     let mut updated = 0usize;
-    for mut memory in targets {
+    for memory in targets {
         let (embedding, model) =
             crate::memory::embed_memory(&cfg, &app.http, &memory.title, &memory.content).await?;
-        memory.embedding = embedding;
-        memory.embedding_model = model;
-        app.db.save_memory(&memory).await?;
-        updated += 1;
+        if app.db.reindex_memory(&memory, &embedding, &model).await? {
+            updated += 1;
+        }
     }
     Ok(Json(
         json!({ "reindexed": updated, "updated": updated, "total": total }),
@@ -975,6 +980,346 @@ mod tests {
         let db = Arc::new(Db::connect(db_path.to_str().unwrap()).await.unwrap());
         let cache = Cache::new("redis://127.0.0.1:6379", false).await;
         Arc::new(App::new(SettingsHandle::new(cfg), db, cache).unwrap())
+    }
+
+    async fn local_model_app() -> (Arc<App>, tokio::net::TcpListener) {
+        let app = test_app(25).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = (*app.settings.get()).clone();
+        cfg.providers.push(crate::config::Provider {
+            id: "test".into(),
+            name: "Test".into(),
+            kind: crate::config::ProviderKind::OpenAiCompatible,
+            base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            api_key: String::new(),
+            models: vec!["answer".into(), "light".into()],
+            embedding_models: vec!["embed".into()],
+        });
+        cfg.default_model = "test/answer".into();
+        cfg.default_light_model = "test/light".into();
+        cfg.default_embedding_model = "test/embed".into();
+        app.settings.set(cfg);
+        (app, listener)
+    }
+
+    // Exercise real asks, SSE, JSON calls and embeddings against a loopback provider.
+    // Only the model's decisions are scripted; the provider records what each stage saw.
+    async fn memory_app(
+        decide: fn(&Value) -> Value,
+    ) -> (Arc<App>, std::sync::mpsc::Receiver<Value>) {
+        let (app, listener) = local_model_app().await;
+        let (record, calls) = std::sync::mpsc::channel();
+        let db = app.db.clone();
+        let chat = move |Json(mut req): Json<Value>| {
+            let db = db.clone();
+            let record = record.clone();
+            async move {
+                let system = req["messages"][0]["content"].as_str().unwrap();
+                let content = if system.starts_with(crate::prompts::EXTRACT_MEMORY_SYSTEM) {
+                    let input: Value =
+                        serde_json::from_str(req["messages"][1]["content"].as_str().unwrap())
+                            .unwrap();
+                    req["status"] = json!(db.get_chat("c").await.unwrap().unwrap().status);
+                    req["input"] = input;
+                    decide(&req["input"]).to_string()
+                } else {
+                    "{}".into() // classify without search, no widgets or suggestions
+                };
+                let streaming = req["stream"] == true;
+                let _ = record.send(req);
+                if streaming {
+                    return "data: {\"choices\":[{\"delta\":{\"content\":\"Sure.\"}}]}\n\ndata: [DONE]\n\n".into_response();
+                }
+                Json(json!({"choices":[{"message":{"content":content}}]})).into_response()
+            }
+        };
+        let embed = |Json(req): Json<Value>| async move {
+            let vector = if req["input"][0].as_str().unwrap().contains("French") {
+                [0.0, 1.0]
+            } else {
+                [1.0, 0.0]
+            };
+            Json(json!({"data":[{"embedding":vector}]}))
+        };
+        let provider = Router::new()
+            .route("/v1/chat/completions", post(chat))
+            .route("/v1/embeddings", post(embed));
+        tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+        (app, calls)
+    }
+
+    async fn memory_ask(app: &Arc<App>, query: &str, use_memory: Option<bool>) -> String {
+        ask_stream(
+            app,
+            json!({"id":"c", "query":query, "use_memory":use_memory}),
+        )
+        .await
+    }
+
+    async fn ask_stream(app: &Arc<App>, body: Value) -> String {
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/ask")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = router(app.clone()).oneshot(req).await.unwrap();
+        let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let stream = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            stream.contains("Sure.") && stream.contains(r#""type":"e""#),
+            "{stream}"
+        );
+        stream
+    }
+
+    #[tokio::test]
+    async fn memory_turns_save_update_and_recall_before_close() {
+        let (app, calls) = memory_app(|input| match input["query"].as_str().unwrap() {
+            "Always reply in French." => json!({"memories":[
+                {"action":"save","title":"Reply language","content":"Prefers French."}
+            ]}),
+            "Switch to English from now on." => json!({"memories":[
+                {"action":"update","id":input["existing"][0]["id"],"title":"Response language","content":"Prefers English."}
+            ]}),
+            _ => json!({"memories":[]}),
+        }).await;
+        memory_ask(&app, "Always reply in French.", None).await;
+        let first = app.db.enabled_memories().await.unwrap().pop().unwrap();
+        assert_eq!(first.kind, "auto");
+        assert_eq!(first.content, "Prefers French.");
+        assert_eq!(first.embedding, [0.0, 1.0]);
+        assert_eq!(first.source_chat_id, "c");
+        assert_eq!(
+            first.source_message_id,
+            app.db.get_messages("c").await.unwrap()[1].id
+        );
+
+        memory_ask(&app, "Switch to English from now on.", None).await;
+        let rows = app.db.enabled_memories().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, first.id);
+        assert_eq!(rows[0].created_at, first.created_at);
+        assert_ne!(rows[0].source_message_id, first.source_message_id);
+        assert_eq!(rows[0].content, "Prefers English.");
+        assert_eq!(rows[0].embedding, [1.0, 0.0]);
+        let extractions: Vec<_> = calls
+            .try_iter()
+            .filter(|r| r.get("input").is_some())
+            .collect();
+        assert_eq!(extractions.len(), 2);
+        assert!(
+            extractions
+                .iter()
+                .all(|r| r["status"] == "done" && r["model"] == "light")
+        );
+        assert_eq!(
+            extractions[1]["input"]["existing"],
+            json!([{
+                "id":first.id, "kind":"auto", "title":first.title, "content":first.content
+            }])
+        );
+
+        let stream = memory_ask(&app, "Which language do I prefer?", None).await;
+        assert!(stream.contains("Prefers English."));
+        let requests: Vec<_> = calls.try_iter().collect();
+        for req in &requests {
+            if req["stream"] == false && req.get("input").is_none() {
+                assert!(!req["messages"].to_string().contains("Prefers English."));
+            }
+        }
+        let writer = requests.iter().find(|r| r["stream"] == true).unwrap();
+        let prompt = writer["messages"][1]["content"].as_str().unwrap();
+        assert!(prompt.contains("[M1]") && prompt.contains("Prefers English."));
+        memory_ask(&app, "What is the capital of Spain?", None).await;
+        assert_eq!(app.db.enabled_memories().await.unwrap().len(), 1);
+        app.db.delete_chat("c").await.unwrap();
+        let row = app.db.get_memory(&first.id).await.unwrap().unwrap();
+        assert!(row.source_chat_id.is_empty() && row.source_message_id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn memory_opt_out_and_secrets_skip_the_extractor() {
+        let (app, calls) = memory_app(|_| {
+            json!({"memories":[
+                {"action":"save","title":"Units","content":"Prefers metric."}
+            ]})
+        })
+        .await;
+        memory_ask(&app, "I prefer metric.", Some(false)).await;
+        memory_ask(&app, "My password=notarealcredential", None).await;
+        let mut cfg = (*app.settings.get()).clone();
+        cfg.memory_enabled = false;
+        app.settings.set(cfg);
+        memory_ask(&app, "I prefer metric.", Some(true)).await;
+        assert!(!calls.try_iter().any(|r| r.get("input").is_some()));
+        assert!(app.db.enabled_memories().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn document_turn_skips_memory_recall_and_extraction_even_when_requested() {
+        let (app, calls) = memory_app(
+            |_| json!({"memories":[{"action":"save","title":"Units","content":"Prefers metric."}]}),
+        )
+        .await;
+        let mut pinned = MemoryRow::new("fact", "t1".into());
+        pinned.pinned = true;
+        pinned.content = "Prefers concise replies.".into();
+        app.db.save_memory(&pinned).await.unwrap();
+        app.uploads
+            .ingest("c", "doc", "notes.txt", b"Document-only context.")
+            .await
+            .unwrap();
+        let stream = ask_stream(&app, json!({
+            "id":"c", "query":"I prefer metric. Summarize my notes.", "files":["doc"], "use_memory":true
+        })).await;
+        assert!(!stream.contains(&pinned.content));
+        let requests: Vec<_> = calls.try_iter().collect();
+        let writer = requests.iter().find(|r| r["stream"] == true).unwrap();
+        let prompt = writer["messages"].to_string();
+        assert!(prompt.contains("Document-only context."));
+        assert!(!prompt.contains(&pinned.content));
+        assert!(requests.iter().all(|r| r.get("input").is_none()));
+        let rows = app.db.enabled_memories().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].content, pinned.content);
+    }
+
+    #[tokio::test]
+    async fn memory_semantic_update_keeps_manual_origin_and_can_be_deleted() {
+        let (app, _calls) = memory_app(|_| {
+            json!({"memories":[
+                {"action":"save","title":"Reply language","content":"Prefers French."}
+            ]})
+        })
+        .await;
+        let body = serde_json::from_value(json!({
+            "title":"Communication", "content":"Usually wants French.", "pinned":true
+        }))
+        .unwrap();
+        let Json(manual) = create_memory(State(app.clone()), Json(body)).await.unwrap();
+        memory_ask(&app, "Always reply in French.", None).await;
+        let rows = app.db.enabled_memories().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, manual["id"]);
+        assert_eq!(rows[0].kind, "fact");
+        assert_eq!(rows[0].content, "Prefers French.");
+        assert!(rows[0].pinned);
+        let status = delete_memory(State(app.clone()), Path(rows[0].id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(app.db.enabled_memories().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn memory_clear_wins_over_pending_reindex_and_patch() {
+        let (app, listener) = local_model_app().await;
+        let db = app.db.clone();
+        // Clear after the handler reads the row, before the embedding response arrives.
+        let embed = move || {
+            let db = db.clone();
+            async move {
+                assert_eq!(db.clear_memories().await.unwrap(), 1);
+                Json(json!({"data":[{"embedding":[1.0, 0.0]}]}))
+            }
+        };
+        let provider = Router::new().route("/v1/embeddings", post(embed));
+        tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+        let mut row = MemoryRow::new("auto", "t1".into());
+        row.content = "Prefers metric.".into();
+        app.db.save_memory(&row).await.unwrap();
+        let Json(stats) = reindex_memories(State(app.clone())).await.unwrap();
+        assert_eq!(stats, json!({"total":1, "updated":0, "reindexed":0}));
+        assert!(app.db.get_memory(&row.id).await.unwrap().is_none());
+
+        app.db.save_memory(&row).await.unwrap();
+        let patch = serde_json::from_value(json!({"content":"Prefers imperial units."})).unwrap();
+        let result = update_memory(State(app.clone()), Path(row.id.clone()), Json(patch)).await;
+        assert!(matches!(result, Err(LibraError::NotFound(_))));
+        assert!(app.db.get_memory(&row.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn memory_create_and_edit_refuse_split_credential_labels() {
+        let app = test_app(25).await;
+        let draft = json!({"title":"Password","content":"notarealcredential"});
+        let body = serde_json::from_value(draft.clone()).unwrap();
+        assert!(matches!(
+            create_memory(State(app.clone()), Json(body)).await,
+            Err(LibraError::BadRequest(_))
+        ));
+        let mut row = MemoryRow::new("auto", "t1".into());
+        row.content = "Uses Linux.".into();
+        app.db.save_memory(&row).await.unwrap();
+        let patch = serde_json::from_value(draft).unwrap();
+        let result = update_memory(State(app.clone()), Path(row.id.clone()), Json(patch)).await;
+        assert!(matches!(result, Err(LibraError::BadRequest(_))));
+        assert_eq!(
+            app.db.get_memory(&row.id).await.unwrap().unwrap().content,
+            row.content
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_api_preserves_origin_and_user_controls() {
+        let (app, _calls) = memory_app(|_| {
+            json!({"memories":[
+                {"action":"save","title":" reply LANGUAGE ","content":"Prefers French."}
+            ]})
+        })
+        .await;
+        let mut cfg = (*app.settings.get()).clone();
+        cfg.default_embedding_model.clear();
+        app.settings.set(cfg.clone());
+        memory_ask(&app, "Always reply in French.", None).await;
+        let Json(list) = list_memories(State(app.clone()), Query(MemoryListQuery::default()))
+            .await
+            .unwrap();
+        assert_eq!(list["stats"]["unindexed"], 1);
+        let id = list["memories"][0]["id"].as_str().unwrap().to_string();
+        let patch = serde_json::from_value(json!({
+            "title":"Reply language","content":"Prefers English.","enabled":false,"pinned":true
+        }))
+        .unwrap();
+        let Json(edited) = update_memory(State(app.clone()), Path(id.clone()), Json(patch))
+            .await
+            .unwrap();
+        assert_eq!(edited["kind"], "auto");
+        assert_eq!(
+            app.db.get_memory(&id).await.unwrap().unwrap().content,
+            "Prefers English."
+        );
+        memory_ask(&app, "Always reply in French.", None).await;
+        let paused = app.db.list_memories("", "", "", "").await.unwrap();
+        assert_eq!(paused.len(), 1);
+        assert_eq!(paused[0].id, id);
+        assert_eq!(paused[0].content, "Prefers French.");
+        assert!(paused[0].pinned && !paused[0].enabled);
+        assert!(app.db.enabled_memories().await.unwrap().is_empty());
+
+        cfg.default_embedding_model = "test/embed".into();
+        app.settings.set(cfg);
+        let Json(stats) = reindex_memories(State(app.clone())).await.unwrap();
+        assert_eq!(stats["reindexed"], 1);
+        assert_eq!(
+            app.db.get_memory(&id).await.unwrap().unwrap().embedding,
+            [0.0, 1.0]
+        );
+        let body = serde_json::from_value(json!({"content":"Uses Linux."})).unwrap();
+        let Json(manual) = create_memory(State(app.clone()), Json(body)).await.unwrap();
+        assert_eq!(manual["kind"], "fact");
+        let Json(stats) = clear_memories(State(app.clone())).await.unwrap();
+        assert_eq!(stats["deleted"], 2);
+        assert!(
+            app.db
+                .list_memories("", "", "", "")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// One `chatId` field and one `files` field, like the upload form posts.

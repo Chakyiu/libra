@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import Scope, { onPasteImages, useAttachments, useFileDrop } from "@/components/Scope";
+import Scope, { hasSelectedDocument, onPasteImages, useAttachments, useFileDrop } from "@/components/Scope";
 import { ImageStrip } from "@/components/ImageStrip";
 import { KindFilter, SheetState, SourcesPanel, SourcesSheet } from "@/components/Sources";
 import Topbar from "@/components/Topbar";
@@ -202,7 +202,7 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
   useEffect(() => setRailOpen(railDefault), [railDefault]);
 
   const send = useCallback(
-    (q: string, fileIds: string[]) => {
+    (q: string, fileIds: string[], files = att.files) => {
       const prior = turnsRef.current.length;
       const key = startRun({
         chatId,
@@ -211,7 +211,7 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
         model,
         depth: getPref("depth"),
         mode: getPref("mode"),
-        memory: getPref("memory"),
+        memory: getPref("memory") && !hasSelectedDocument(files, fileIds),
         prior: turnsRef.current,
         reload,
         settle,
@@ -222,7 +222,7 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
       setScrollTarget(key);
       setSheet("closed");
     },
-    [chatId, model, reload, settle, setLive],
+    [chatId, model, reload, settle, setLive, att.files],
   );
 
   // history
@@ -331,7 +331,7 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
       seeded.current = true;
       clearHandoff(chatId);
       window.history.replaceState(null, "", `/?chat=${chatId}`);
-      send(seed, handoff?.selected ?? []);
+      send(seed, handoff?.selected ?? [], handoff?.files);
     }, 0);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps

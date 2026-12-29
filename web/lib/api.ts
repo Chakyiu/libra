@@ -56,7 +56,8 @@ export type ModelOptions = { chat: string[]; embedding: string[] };
 
 export type Memory = {
   id: string;
-  kind: "fact" | string;
+  /** How this memory was first saved. Later edits and updates keep its origin. */
+  kind: "fact" | "auto";
   title: string;
   content: string;
   pinned: boolean;

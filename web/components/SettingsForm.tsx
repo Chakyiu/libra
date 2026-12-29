@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import Topbar, { VERSION, useHost } from "@/components/Topbar";
 import FetchedModelSelect from "@/components/FetchedModelSelect";
@@ -445,7 +446,7 @@ function AnsweringPanel({ s, set, onAddProvider }: { s: Settings; set: SetField;
           <Row label="Answer model" help="Writes every answer. The composer can switch models for a single question.">
             <ModelSelect value={s.defaultModel} options={chat} onChange={(v) => set("defaultModel", v)} label="Answer model" />
           </Row>
-          <Row label="Fast model" help="Classifies questions, rewrites follow-ups, picks widgets and names threads. Small and quick is fine.">
+          <Row label="Fast model" help="Classifies questions, rewrites follow-ups, picks widgets, names threads and summarizes memories.">
             <ModelSelect
               value={s.defaultLightModel}
               options={chat}
@@ -500,13 +501,24 @@ function AnsweringPanel({ s, set, onAddProvider }: { s: Settings; set: SetField;
       </Row>
 
       <p className="kicker panel__sub">Memory</p>
-      <Row label="Use saved memory" help="Recall explicit facts from the Memory page while answers are written. Memory never affects search planning and pauses when answering from attached files.">
+      <Row
+        label="Use saved memory"
+        help={
+          <>
+            Libra can save short summaries after answers and recall them when writing replies, never when planning searches.
+            Both pause when you turn this off or ask about attached documents. Edit or clear saved items in <Link href="/memory/">Memory</Link>.
+          </>
+        }
+      >
         <Switch checked={s.memoryEnabled !== false} onChange={(v) => set("memoryEnabled", v)} label="Use saved memory" />
       </Row>
-      <Row label="Local-only memory" help="When on, memory recall is skipped if the embedding or answer provider is remote. Turn this off only if sending saved facts to those providers is acceptable.">
+      <Row
+        label="Local-only memory"
+        help="When on, Libra skips automatic saving if the fast model is remote and skips recall if the embedding or answer model is remote. When off, those providers may receive saved memories."
+      >
         <Switch checked={s.memoryLocalOnly !== false} onChange={(v) => set("memoryLocalOnly", v)} label="Local-only memory" />
       </Row>
-      <Row label="Memories per answer" help={`How many relevant saved facts an answer can use. ${s.memoryLimit ?? 5} currently.`}>
+      <Row label="Memories per answer" help={`How many relevant memories an answer can use. ${s.memoryLimit ?? 5} currently.`}>
         <input type="range" min={1} max={10} value={s.memoryLimit ?? 5} onChange={(e) => set("memoryLimit", Number(e.target.value))} aria-label="Memories per answer" />
       </Row>
 
@@ -1003,16 +1015,17 @@ function DataPanel() {
   const { health } = useInstance();
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
+  const [memoryNote, setMemoryNote] = useState("");
 
   async function clearMemories() {
-    if (!window.confirm("Delete every saved memory? Threads and uploaded files stay as they are.")) return;
+    if (!window.confirm("Delete all memories, including automatic summaries and manual entries? This can’t be undone.")) return;
     setBusy(true);
-    setNote("");
+    setMemoryNote("");
     try {
       await api("/api/memories", { method: "DELETE" });
-      setNote("Deleted saved memories.");
+      setMemoryNote("Deleted all memories. Threads and uploaded files are unchanged.");
     } catch (e: any) {
-      setNote(`Could not delete saved memories: ${e.message}`);
+      setMemoryNote(`Could not delete saved memories: ${e.message}`);
     } finally {
       setBusy(false);
     }
@@ -1049,7 +1062,7 @@ function DataPanel() {
           {chats.length >= 100 ? "100+ threads" : plural(chats.length, "thread")} · stored in SQLite
         </p>
         <h2>Threads &amp; data</h2>
-        <p>Questions, answers, their sources and uploaded files live in SQLite on this host. Nothing leaves it except the questions you send to search and model providers.</p>
+        <p>Threads, uploaded files and memories are stored in SQLite on this host. Your provider settings determine which models can process them.</p>
       </header>
 
       <Row label="Result cache" help="Search results and embeddings are cached in Redis when it’s reachable. Without it everything still works, just slower.">
@@ -1058,7 +1071,11 @@ function DataPanel() {
       <Row label="Version" help="The web UI build served by this instance.">
         <span className="meta">{VERSION ? `v${VERSION}` : "—"}</span>
       </Row>
-      <Row label="Delete saved memory" help="Removes every explicit fact saved on the Memory page. Threads are not deleted.">
+      <Row
+        label="Delete saved memory"
+        help={<span role="status">{memoryNote || "Deletes all automatic summaries and manual entries. Keeps threads, uploaded files and memory settings."}</span>}
+        danger
+      >
         <button type="button" className="btn" onClick={clearMemories} disabled={busy}>
           Delete memory…
         </button>

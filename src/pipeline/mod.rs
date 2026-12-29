@@ -692,7 +692,7 @@ impl Pipeline {
         Self::emit(tx, Event::Block(block));
     }
 
-    /// Persist the answer so far. Failures are logged; the stream keeps going.
+    /// Persist the answer so far. Return false on failure or a racing stop.
     async fn checkpoint(
         &self,
         turn: &LiveTurn,
@@ -700,12 +700,12 @@ impl Pipeline {
         blocks: &[Block],
         phase: &str,
         error: &str,
-    ) {
+    ) -> bool {
         if turn.assistant_id.is_empty() {
-            return;
+            return false;
         }
         let now = self.cfg.get().now();
-        if let Err(e) = self
+        match self
             .db
             .write_turn(
                 &turn.chat_id,
@@ -720,7 +720,11 @@ impl Pipeline {
             )
             .await
         {
-            tracing::warn!("could not store thread state: {e}");
+            Ok(written) => written,
+            Err(e) => {
+                tracing::warn!("could not store thread state: {e}");
+                false
+            }
         }
     }
 
@@ -797,6 +801,11 @@ impl Pipeline {
         let started = Instant::now();
         let chat_id = req.id.clone();
         let query = req.query.clone();
+        let memory_revision = if cfg.memory_enabled && req.use_memory.unwrap_or(true) {
+            Some(self.db.memory_revision().await)
+        } else {
+            None
+        };
         // The client generates the chat id, so the row may not exist yet.
         if let Err(e) = self.db.create_chat(&chat_id, &cfg.now()).await {
             tracing::warn!("could not create chat row: {e}");
@@ -1112,13 +1121,11 @@ impl Pipeline {
         } else {
             None
         };
+        // Document answers pause both recall and post-answer extraction, even for API callers.
+        let memory_revision = memory_revision.filter(|_| document_context.is_none());
         // Memory recall is answer-side retrieval only. It never participates in planning,
         // classification, widget choice, or any outbound search query.
-        let memory_recall = if document_context.is_none()
-            && !from_history
-            && cfg.memory_enabled
-            && req.use_memory.unwrap_or(true)
-        {
+        let memory_recall = if !from_history && memory_revision.is_some() {
             match cut(
                 &turn.cancel,
                 &tx,
@@ -1750,7 +1757,7 @@ impl Pipeline {
 
         // The question was stored when the ask began. This writes the finished answer onto that row.
         // If that insert failed, fall back to appending the pair now.
-        if turn.assistant_id.is_empty() {
+        let saved_id = if turn.assistant_id.is_empty() {
             let now = cfg.now();
             if let Err(e) = self
                 .db
@@ -1773,12 +1780,13 @@ impl Pipeline {
             {
                 tracing::warn!("failed to save user message: {e}");
             }
-            if let Err(e) = self
+            let assistant_id = uuid::Uuid::new_v4().to_string();
+            match self
                 .db
                 .save_message(
                     &chat_id,
                     &ChatMessage {
-                        id: uuid::Uuid::new_v4().to_string(),
+                        id: assistant_id.clone(),
                         role: "assistant".into(),
                         content: answer.clone(),
                         blocks,
@@ -1792,10 +1800,43 @@ impl Pipeline {
                 )
                 .await
             {
-                tracing::warn!("failed to save assistant message: {e}");
+                Ok(()) => Some(assistant_id),
+                Err(e) => {
+                    tracing::warn!("failed to save assistant message: {e}");
+                    None
+                }
             }
         } else {
-            self.checkpoint(&turn, &answer, &blocks, "done", "").await;
+            self.checkpoint(&turn, &answer, &blocks, "done", "")
+                .await
+                .then_some(turn.assistant_id)
+        };
+
+        // Finish memory work before Close, without changing a persisted answer on
+        // failure or cancellation. Don't use a stale provider/privacy configuration.
+        if let (Some(message_id), Some(memory_revision)) = (saved_id, memory_revision)
+            && Arc::ptr_eq(&cfg, &self.cfg.get())
+        {
+            let completed = crate::memory::CompletedTurn {
+                chat_id: &chat_id,
+                message_id: &message_id,
+                query: &query,
+                answer: &answer,
+                memory_revision,
+            };
+            let extract = crate::memory::extract(&self.db, &cfg, &light_llm, completed);
+            match cut(
+                &turn.cancel,
+                &tx,
+                tokio::time::timeout(Duration::from_secs(15), extract),
+            )
+            .await
+            {
+                Ok(Err(_)) => tracing::warn!("automatic memory extraction timed out"),
+                // Provider errors can include model output. Keep it out of the log.
+                Ok(Ok(Err(_))) => tracing::warn!("automatic memory extraction failed"),
+                _ => {}
+            }
         }
 
         // 10. name the conversation from its first question
