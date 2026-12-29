@@ -108,9 +108,13 @@
 }
 .provider__note.is-warn { color: var(--warn); margin: 12px 0 0; }
 
-.model-fetch { display: flex; flex-direction: column; gap: 8px; }
-.model-fetch .provider__note { margin: 0; overflow-wrap: anywhere; }
+.provider__key,
+.model-fetch { grid-column: 1 / -1; }
+.model-fetch { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.model-fetch .provider__note { flex: 1 1 14rem; margin: 0; overflow-wrap: anywhere; }
+.model-fetch .provider__note:empty { flex-basis: 0; }
 .model-picker {
+  flex: 1 0 auto;
   width: 100%;
   min-height: 6.5rem;
   font-family: var(--font-mono);

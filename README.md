@@ -46,7 +46,7 @@ One binary serves the API and the pre-built UI.
 </p>
 
 <p align="center">
-<b>Settings → Model providers</b>: add a provider, list its models, done. &nbsp;·&nbsp; <b>On a phone</b>: the same thread, sources in a sheet.<br>
+<b>Settings → Model providers</b>: one Fetch models action fills both pickers. &nbsp;·&nbsp; <b>On a phone</b>: the same thread, sources in a sheet.<br>
 <img src="docs/screenshots/settings.png" alt="Model providers settings" width="590"> <img src="docs/screenshots/mobile-sources.png" alt="Mobile sources sheet" width="250">
 </p>
 
@@ -134,8 +134,10 @@ pins a version other than the one in `docker-compose.yml`.
 
 Compose requires an auth token and publishes port 3001 only on loopback. A fresh instance has no model
 providers: open **`http://localhost:3001/settings/?tab=providers`**, add one (Ollama, OpenAI,
-OpenRouter, Anthropic, Gemini or any OpenAI-compatible server) with the models it serves, and ask
-something. Nothing else needs configuring — search works through the bundled SearxNG.
+OpenRouter, Anthropic, Gemini or any OpenAI-compatible server), choose the chat and embedding models
+it should use, and ask something. Opening that tab fetches each Ollama or OpenAI-compatible
+provider’s full model list once and fills both pickers; **Fetch models** does the same on demand.
+Anthropic and Gemini stay typed. Nothing else needs configuring — search works through the bundled SearxNG.
 
 The database is one SQLite file at `$LIBRA_DATA_DIR/libra.db` — `/data/libra.db` in the image and
 in Compose, `~/.local/share/libra/libra.db` on Linux when `LIBRA_DATA_DIR` is unset. Nothing else
@@ -369,6 +371,14 @@ Settings are held in an `Arc<RwLock<Config>>`; a change swaps the `Arc` and each
 keeps the snapshot it started with. No subsystem rebuild, no restart. Model providers and the models
 chosen from them are the exception — those come only from Settings, never from env vars.
 
+On **Settings → Model providers**, each Ollama or OpenAI-compatible card has one **Fetch models**
+button. Opening the tab does the same automatically for every such provider that has a base URL.
+One fetch calls `POST /api/providers/models` once and shows that unsplit list in both the chat
+picker and the embedding picker. You still choose chat ids and embedding ids separately; fetching
+does not select models. Saved ids stay in a picker even when a later fetch omits them, and you can
+still type comma-separated ids. A failed, empty, or timed-out fetch leaves both selections
+unchanged. Anthropic and Gemini have no fetch button.
+
 A provider on a LAN host with its own CA or a self-signed certificate needs that trust at the client,
 or every call fails the handshake before it reaches the server. Both are env-only and read at startup:
 
@@ -445,7 +455,7 @@ multi-user auth in front of it with a reverse proxy.
 | `POST /api/jobs/{id}/run` | start it now, outside its schedule |
 | `GET /api/jobs/{id}/runs?limit=20` | run history: status, exit code, stdout, stderr, and `chat_id` for prompt jobs |
 | `GET /api/settings` · `PUT /api/settings` | read / patch the whole config, applied hot |
-| `POST /api/providers/models` | `{id, type, base_url, api_key}` → `{models: [id, …]}` — lists an OpenAI-compatible provider’s `/v1/models`. Blank URL or key uses the saved provider of that id. The key stays on this host |
+| `POST /api/providers/models` | `{id, type, base_url, api_key}` → `{models: [id, …]}` — lists an OpenAI-compatible provider’s `/v1/models` as one unsplit list. Settings uses that list for both chat and embedding pickers. Blank URL or key uses the saved provider of that id. The key stays on this host |
 | `GET /api/models` · `GET /api/health` | model ids · status + redis + providers |
 
 SSE frames are `data: {...}` with `type`: `id` (chat id), `b` (block), `t` (reasoning delta),
