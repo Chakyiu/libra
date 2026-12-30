@@ -446,7 +446,7 @@
   width: 100%;
   height: 26rem;
   border: 0;
-  background: #fff;
+  background: var(--surface);
 }
 
 .answer ul,

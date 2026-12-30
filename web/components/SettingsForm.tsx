@@ -778,6 +778,7 @@ function ProvidersPanel({ providers, onChange }: { providers: Provider[]; onChan
 
 function AppearancePanel() {
   const theme = usePref("theme");
+  const palette = usePref("palette");
   const col = usePref("col");
   const face = usePref("face");
   const size = usePref("size");
@@ -791,6 +792,7 @@ function AppearancePanel() {
     leading !== PREF_DEFAULTS.leading ||
     font !== PREF_DEFAULTS.font ||
     theme !== PREF_DEFAULTS.theme ||
+    palette !== PREF_DEFAULTS.palette ||
     rail !== PREF_DEFAULTS.rail;
 
   return (
@@ -801,7 +803,7 @@ function AppearancePanel() {
         <p>Libra is a reading tool before it is a chat tool. These apply as you change them — open a thread and look.</p>
       </header>
 
-      <Row label="Theme" help="Light is the default; dark keeps the same paper-and-ink contrast.">
+      <Row label="Theme" help="Light, Dark, and System still choose appearance. Paper is the current look. GitHub uses Primer colors. System follows the OS for whichever palette is selected.">
         <Seg
           label="Theme"
           value={theme}
@@ -810,6 +812,17 @@ function AppearancePanel() {
             { value: "light", label: "Light" },
             { value: "dark", label: "Dark" },
             { value: "system", label: "System" },
+          ]}
+        />
+      </Row>
+      <Row label="Palette" help="Paper is the current look. GitHub uses Primer colors.">
+        <Seg
+          label="Palette"
+          value={palette}
+          onChange={(v) => setPref("palette", v)}
+          options={[
+            { value: "paper", label: "Paper" },
+            { value: "github", label: "GitHub" },
           ]}
         />
       </Row>
@@ -893,6 +906,7 @@ function AppearancePanel() {
             className="linkish meta"
             onClick={() => {
               setPref("theme", PREF_DEFAULTS.theme);
+              setPref("palette", PREF_DEFAULTS.palette);
               setPref("col", PREF_DEFAULTS.col);
               setPref("face", PREF_DEFAULTS.face);
               setPref("size", PREF_DEFAULTS.size);

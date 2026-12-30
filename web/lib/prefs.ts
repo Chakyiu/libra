@@ -5,10 +5,13 @@ import { useSyncExternalStore } from "react";
 /** Per-browser reading preferences. Keys match the inline boot script in app/layout.tsx. */
 export type ThemePref = "light" | "dark" | "system";
 
+export type PalettePref = "paper" | "github";
+
 export type FacePref = "default" | "serif" | "sans" | "mono";
 
 export type Prefs = {
   theme: ThemePref;
+  palette: PalettePref;
   sidebar: "expanded" | "collapsed";
   /** answer column width in rem; 0 fills the page */
   col: number;
@@ -38,6 +41,7 @@ export const LEADING_MAX = 1.85;
 
 export const PREF_DEFAULTS: Prefs = {
   theme: "light",
+  palette: "paper",
   sidebar: "expanded",
   col: 0,
   face: "default",
@@ -53,6 +57,7 @@ export const PREF_DEFAULTS: Prefs = {
 
 const KEY: Record<keyof Prefs, string> = {
   theme: "libra:theme",
+  palette: "libra:palette",
   sidebar: "libra:sidebar",
   col: "libra:col",
   face: "libra:face",
@@ -75,6 +80,8 @@ function parse<K extends keyof Prefs>(key: K, raw: string | null): Prefs[K] {
   switch (key) {
     case "theme":
       return (["light", "dark", "system"].includes(raw) ? raw : fallback) as Prefs[K];
+    case "palette":
+      return (raw === "github" ? "github" : "paper") as Prefs[K];
     case "sidebar":
       return (raw === "collapsed" ? "collapsed" : "expanded") as Prefs[K];
     case "face":
@@ -115,6 +122,16 @@ export function resolvedTheme(): "light" | "dark" {
   return pref;
 }
 
+export function resolvedPalette(): PalettePref {
+  return getPref("palette");
+}
+
+export function chromeColor(): string {
+  const dark = resolvedTheme() === "dark";
+  if (resolvedPalette() === "github") return dark ? "#0d1117" : "#ffffff";
+  return dark ? "#2a2724" : "#faf8f5";
+}
+
 /** A font-family list, with anything that is not a family name removed. */
 export function safeFontFamily(raw: string): string {
   return raw.replace(/[^A-Za-z0-9 ,.'"-]/g, "").slice(0, 80);
@@ -135,6 +152,7 @@ export function applyPrefs() {
   const root = document.documentElement;
   root.dataset.themePref = getPref("theme");
   root.dataset.theme = resolvedTheme();
+  root.dataset.palette = resolvedPalette();
   root.dataset.sidebar = getPref("sidebar");
   const face = getPref("face");
   if (face === "default") delete root.dataset.face;
@@ -153,7 +171,7 @@ export function applyPrefs() {
     delete root.dataset.font;
     root.style.removeProperty("--font-custom");
   }
-  const chrome = resolvedTheme() === "dark" ? "#2a2724" : "#faf8f5";
+  const chrome = chromeColor();
   document.querySelectorAll('meta[name="theme-color"]').forEach((node, index) => {
     if (index > 0) {
       node.remove();
@@ -205,6 +223,10 @@ export function usePref<K extends keyof Prefs>(key: K): Prefs[K] {
 
 export function useResolvedTheme(): "light" | "dark" {
   return useSyncExternalStore(subscribe, resolvedTheme, () => "light");
+}
+
+export function useResolvedPalette(): PalettePref {
+  return useSyncExternalStore(subscribe, resolvedPalette, () => "paper");
 }
 
 export function useMedia(query: string, serverValue = false): boolean {
