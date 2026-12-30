@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Libra — answering…</title>
 <link rel="stylesheet" href="libra.css">
-<script>try{var t=localStorage.getItem('libra:theme')||'light';document.documentElement.dataset.theme=t==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):t;}catch(e){}</script>
+<script>try{var d=document.documentElement,t=localStorage.getItem('libra:theme')||'light';d.dataset.themePref=t;d.dataset.theme=t==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):t;d.dataset.palette=localStorage.getItem('libra:palette')==='github'?'github':'paper';}catch(e){}</script>
 <style>
   .source.is-pending { display: none; }
   .composer.is-busy { opacity: 0.55; pointer-events: none; }
@@ -90,11 +90,22 @@
       <span class="topbar__title">Firecracker cold-start, this year</span>
       <span class="topbar__spacer"></span>
       <button class="btn btn--quiet" id="replay" data-od-id="replay">Replay stream</button>
-      <button class="btn btn--quiet" data-theme-toggle data-od-id="theme-toggle">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true" data-theme-icon="light"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.6v2.4M12 19v2.4M21.4 12H19M5 12H2.6M18.6 5.4 16.9 7.1M7.1 16.9 5.4 18.6M18.6 18.6 16.9 16.9M7.1 7.1 5.4 5.4" stroke-linecap="round"/></svg>
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true" data-theme-icon="dark" hidden><path d="M20 14.2A8.4 8.4 0 0 1 9.8 4 8.4 8.4 0 1 0 20 14.2Z" stroke-linejoin="round"/></svg>
-        <span data-theme-label>Light</span>
-      </button>
+      <div class="theme-menu" data-theme-menu data-od-id="theme-toggle">
+        <button class="btn btn--quiet" type="button" data-theme-menu-btn aria-haspopup="menu" aria-expanded="false" aria-label="Theme: Light">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true" data-theme-icon="light"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.6v2.4M12 19v2.4M21.4 12H19M5 12H2.6M18.6 5.4 16.9 7.1M7.1 16.9 5.4 18.6M18.6 18.6 16.9 16.9M7.1 7.1 5.4 5.4" stroke-linecap="round"/></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true" data-theme-icon="dark" hidden><path d="M20 14.2A8.4 8.4 0 0 1 9.8 4 8.4 8.4 0 1 0 20 14.2Z" stroke-linejoin="round"/></svg>
+          <span data-theme-label>Light</span>
+        </button>
+        <div class="menu" role="menu" hidden>
+          <p class="menu__label">Appearance</p>
+          <button type="button" role="menuitemradio" data-theme-set="light" aria-checked="true" aria-pressed="true">Light<svg class="menu__check" data-theme-check width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M5 12.5 10 17.5 19 7"/></svg></button>
+          <button type="button" role="menuitemradio" data-theme-set="dark" aria-checked="false" aria-pressed="false">Dark<svg class="menu__check" data-theme-check width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true" hidden><path d="M5 12.5 10 17.5 19 7"/></svg></button>
+          <button type="button" role="menuitemradio" data-theme-set="system" aria-checked="false" aria-pressed="false">System<svg class="menu__check" data-theme-check width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true" hidden><path d="M5 12.5 10 17.5 19 7"/></svg></button>
+          <p class="menu__label">Palette</p>
+          <button type="button" role="menuitemradio" data-palette-set="paper" aria-checked="true" aria-pressed="true">Paper<svg class="menu__check" data-theme-check width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M5 12.5 10 17.5 19 7"/></svg></button>
+          <button type="button" role="menuitemradio" data-palette-set="github" aria-checked="false" aria-pressed="false">GitHub<svg class="menu__check" data-theme-check width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true" hidden><path d="M5 12.5 10 17.5 19 7"/></svg></button>
+        </div>
+      </div>
       <a class="btn btn--quiet" href="settings.html" data-od-id="topbar-settings">Settings</a>
     </div>
 

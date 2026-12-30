@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useMemo, useState } from "react";
 import { cssColorToHex } from "@/lib/color";
-import { useResolvedTheme } from "@/lib/prefs";
+import { useResolvedPalette, useResolvedTheme } from "@/lib/prefs";
 
 type RenderState =
   | { state: "loading"; svg: null; error: null }
@@ -26,11 +26,32 @@ const FALLBACKS = {
     border: "#34302b",
     accent: "#d48272",
   },
+  githubLight: {
+    surface: "#ffffff",
+    sunken: "#f6f8fa",
+    fg: "#1f2328",
+    muted: "#59636e",
+    border: "#d1d9e0",
+    accent: "#0969da",
+  },
+  githubDark: {
+    surface: "#151b23",
+    sunken: "#010409",
+    fg: "#f0f6fc",
+    muted: "#9198a1",
+    border: "#3d444d",
+    accent: "#4493f8",
+  },
 };
 
-function token(name: keyof (typeof FALLBACKS)["light"], theme: "light" | "dark"): string {
+function fallbackSet(theme: "light" | "dark", palette: "paper" | "github") {
+  if (palette === "github") return theme === "dark" ? FALLBACKS.githubDark : FALLBACKS.githubLight;
+  return FALLBACKS[theme];
+}
+
+function token(name: keyof (typeof FALLBACKS)["light"], theme: "light" | "dark", palette: "paper" | "github"): string {
   const raw = getComputedStyle(document.documentElement).getPropertyValue(`--${name}`).trim();
-  return cssColorToHex(raw) ?? FALLBACKS[theme][name];
+  return cssColorToHex(raw) ?? fallbackSet(theme, palette)[name];
 }
 
 function mixHex(color: string, toward: string, amount: number): string {
@@ -42,13 +63,13 @@ function mixHex(color: string, toward: string, amount: number): string {
   return `#${channels.join("")}`;
 }
 
-function themeVariables(theme: "light" | "dark") {
-  const surface = token("surface", theme);
-  const sunken = token("sunken", theme);
-  const fg = token("fg", theme);
-  const muted = token("muted", theme);
-  const border = token("border", theme);
-  const accent = token("accent", theme);
+function themeVariables(theme: "light" | "dark", palette: "paper" | "github") {
+  const surface = token("surface", theme, palette);
+  const sunken = token("sunken", theme, palette);
+  const fg = token("fg", theme, palette);
+  const muted = token("muted", theme, palette);
+  const border = token("border", theme, palette);
+  const accent = token("accent", theme, palette);
   const pieBase =
     theme === "light"
       ? [mixHex(accent, surface, 0.45), mixHex(muted, surface, 0.4), mixHex(fg, surface, 0.18), border, sunken, surface]
@@ -157,6 +178,7 @@ function shownSource(source: string, incomplete: boolean): string {
 
 export default function MermaidBlock({ source, incomplete = false, writing = false }: { source: string; incomplete?: boolean; writing?: boolean }) {
   const theme = useResolvedTheme();
+  const palette = useResolvedPalette();
   const reactId = useId().replace(/[^A-Za-z0-9_-]/g, "");
   const id = `mermaid-${reactId}`;
   const label = useMemo(() => diagramLabel(source), [source]);
@@ -182,7 +204,7 @@ export default function MermaidBlock({ source, incomplete = false, writing = fal
           theme: "base",
           darkMode: theme === "dark",
           fontFamily: getComputedStyle(document.body).fontFamily,
-          themeVariables: themeVariables(theme),
+          themeVariables: themeVariables(theme, palette),
         });
         const out = await mermaid.render(id, source);
         if (!cancelled) setRendered({ state: "ready", svg: prepareSvg(out.svg, label, id), error: null });
@@ -195,7 +217,7 @@ export default function MermaidBlock({ source, incomplete = false, writing = fal
     return () => {
       cancelled = true;
     };
-  }, [source, theme, id, label, immediateError]);
+  }, [source, theme, palette, id, label, immediateError]);
 
   const error = immediateError ?? rendered.error;
   const state = immediateError ? "error" : rendered.state;
