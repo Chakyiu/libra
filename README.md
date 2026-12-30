@@ -38,7 +38,7 @@ One binary serves the API and the pre-built UI.
 - **Multilingual.** Ask in Chinese, get a Chinese answer and a Chinese thread title. A recalled reply-language preference wins unless this request names another language.
 - **Stops, survives, reloads.** Answers stream over SSE; reloading mid-answer restores the partial turn and keeps polling. Stopping keeps what was written. No accounts, no cookies, no telemetry.
 - **Optional access token.** Set one env var and every `/api` call needs it; cross-origin access is closed by default. See [Securing it](#securing-it).
-- **Made for reading.** Serif or sans answer typeface, an answer-width slider, light / dark / system, `/` to ask from anywhere, `N` for a new thread.
+- **Made for reading.** Serif or sans answer typeface, an answer-width slider, Light / Dark / System appearance, Paper or GitHub palette, `/` to ask from anywhere, `N` for a new thread. Paper Light is the default. Paper is the current look; GitHub Light and GitHub Dark use Primer colors. System follows the OS for whichever palette is selected. Settings has Theme and Palette; the topbar menu lists Light, Dark, System, Paper, and GitHub.
 
 <p align="center">
 <b>Dark mode</b> — the same thread at 2 a.m. &nbsp;·&nbsp; <b>The empty state</b> is the whole onboarding.<br>
