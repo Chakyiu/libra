@@ -92,7 +92,7 @@ like one you asked for. Prompt jobs skip memory.
 | cache | none | Redis: search results, Discover articles, currency rates |
 | research loop | native tool-calling, 2–25 iterations | plan the queries, then 1, 2 or 3 search rounds (fast, balance, deep) |
 | providers | OpenAI/Anthropic/Gemini/Groq/Ollama/… | OpenAI-compatible (incl. OpenRouter, Ollama, LM Studio), Anthropic, Gemini |
-| search | SearxNG only | SearxNG, Brave, Tavily, Exa, DuckDuckGo, Bing HTML scrape, Firecrawl — per-kind ordered fallback |
+| search | SearxNG only | SearxNG, Brave, Tavily, Exa, DuckDuckGo, Bing HTML scrape, Firecrawl and optional Agent-Reach — per-kind ordered fallback |
 | UI | full React app | lean Next.js app, statically exported and served by the Rust binary |
 
 The research loop is the main behavioural deviation. Upstream drives a multi-iteration agent
@@ -100,9 +100,11 @@ through native tool calls, which needs a strong model. Libra instead asks the **
 to search first, runs those queries, then asks it what to search next. Balance does one follow-up
 round, Deep does two, Fast stops after the first. The fast model then drops sources that cannot
 help, the **rerank** model orders what remains, and Libra reads the question's links and
-those sources before the **answer** model writes. [Obscura](https://github.com/h4ckf0r0day/obscura)
-does that read when it is installed: it runs the page's scripts and, in a stealth build, fetches
-with a browser-like TLS fingerprint. Without the binary, Libra falls back to a plain HTTP fetch.
+those sources before the **answer** model writes. When Agent-Reach found the source, that
+CLI reads first. Other pages use a plain HTTP fetch when the HTML is already a document,
+then [Obscura](https://github.com/h4ckf0r0day/obscura) when it is installed: it runs the
+page's scripts and, in a stealth build, fetches with a browser-like TLS fingerprint.
+Without the binary, Libra keeps the HTTP result.
 
 Three model slots, so a 7B local model can plan and filter while a bigger one writes:
 
@@ -163,8 +165,9 @@ first provider that yields results wins.
 
 ### Optional Agent-Reach
 
-Docker includes [Agent-Reach v1.6.3](https://github.com/Panniantong/Agent-Reach/releases/tag/v1.6.3).
-For a native server, install the official release wheel with `uv` and Python 3.11 or newer
+An image built from this checkout includes [Agent-Reach v1.6.3](https://github.com/Panniantong/Agent-Reach/releases/tag/v1.6.3).
+The published `chakyiu/libra` image stays on the last release until a later image ships this change.
+For a native server, install the official release wheel with `uv` and Python 3.10 or newer
 as the user running Libra. Do not install the similarly named PyPI project.
 
 ```sh
@@ -173,7 +176,9 @@ uv tool install bilibili-cli==0.6.2   # supplies bili for public Bilibili search
 ```
 
 Put both executables on the server’s `PATH` (or set `AGENT_REACH_BIN` to the absolute
-path of `agent-reach`). No setup, login, browser profile or tokens are needed. In
+path of `agent-reach`). No setup, login, browser profile or tokens are needed. The
+browser talks only to Libra: Settings checks the CLI through `/api/search/agent-reach`,
+and search and reading run on the server. In
 **Settings → Search & sources**, turn on Agent-Reach and save. It starts off, and its
 first enable adds `agent-reach` at the end of the Web order. Move that ID earlier
 to prefer it. Turning it off skips discovery and reading but keeps its place.
@@ -183,8 +188,12 @@ GitHub and Bilibili search. V2EX has no native keyword search: Libra restricts a
 web query to V2EX topics and uses the V2EX API reader. Web reads send public
 URLs to Jina or Exa. Video results use descriptions and page text, not frame
 analysis. Pasting a video link still uses the separate video pipeline. A missing
-CLI or a failed search falls through to the next eligible provider; failed reads
-use Obscura, or HTTP when it is absent. Public services can rate-limit requests.
+CLI or a failed search falls through to the next eligible provider. For a source
+Agent-Reach found, Libra reads with that CLI first; a failed read uses Obscura,
+or HTTP when Obscura is absent. Other pages keep the usual HTTP or Obscura read.
+Duplicate URLs are dropped before numbering. Source cards and citation buttons keep
+the discovery label, such as `YouTube via Agent-Reach`, even when a later reader
+opens the page. Public services can rate-limit requests.
 
 ## Memory
 
@@ -512,7 +521,7 @@ src/
   search/            provider trait + 8 providers + fallback router with Redis cache
   memory.rs          extract short summaries, embed, recall; never used for search planning
   pipeline/          ask(): classify → widgets → plan → rounds → filter → rerank → read pages → answer (or report) → suggestions
-  fetch.rs           read cited pages with Obscura, or a plain HTTP fetch when it is not installed
+  fetch.rs           read cited pages; Agent-Reach discoveries use that CLI first, then Obscura or HTTP
   automator/         cron schedules, the msb call that starts one microVM per run, run history, webhooks,
                      and a helper that turns one sentence into a saved job
   notify.rs          Telegram Bot API: announce a finished run, list the chats that messaged the bot, test send
