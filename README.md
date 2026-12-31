@@ -121,18 +121,11 @@ export LIBRA_AUTH_TOKEN="$(openssl rand -hex 24)"
 docker compose up --build          # UI + API on http://localhost:3001 (published on loopback only)
 ```
 
-The same file also names a published image (`chakyiu/libra`), so a checkout is not required to
-run it — pull the released image instead of building one:
-
-```bash
-export LIBRA_AUTH_TOKEN="$(openssl rand -hex 24)"
-docker compose pull && docker compose up --no-build
-```
+Compose names `chakyiu/libra:0.1.0` as the default image. Docker Hub currently has no
+`chakyiu/libra` repository, so build from this checkout. Set `LIBRA_IMAGE` to run a local
+or custom image instead of that default.
 
 At startup, if the entrypoint already runs as uid 10001, it skips ownership changes and starts Libra when `/data` is writable. Otherwise it repairs `/data` for uid 10001 as root, then drops privileges before starting Libra. This handles fresh and existing named volumes and writable bind mounts without a separate host-side chown step. On bind mounts, the root initialization path changes the host directory and its contents to uid/gid 10001. A root-owned bind mount must allow chown/chmod; when running as uid 10001, a restricted mount must already be writable by that uid. The entrypoint exits with a `/data`-specific error if it cannot proceed. For read-only or ownership-restricted mounts, make the host directory writable and owned by uid/gid 10001, or use a writable mount that permits the root initialization.
-
-`LIBRA_IMAGE=chakyiu/libra:<tag> docker compose pull && LIBRA_IMAGE=chakyiu/libra:<tag> docker compose up --no-build`
-pins a version other than the one in `docker-compose.yml`.
 
 Compose requires an auth token and publishes port 3001 only on loopback. A fresh instance has no model
 providers: open **`http://localhost:3001/settings/?tab=providers`**, add one (Ollama, OpenAI,
@@ -166,7 +159,7 @@ first provider that yields results wins.
 ### Optional Agent-Reach
 
 An image built from this checkout includes [Agent-Reach v1.6.3](https://github.com/Panniantong/Agent-Reach/releases/tag/v1.6.3).
-The published `chakyiu/libra` image stays on the last release until a later image ships this change.
+Docker Hub currently has no `chakyiu/libra` repository.
 For a native server, install the official release wheel with `uv` and Python 3.10 or newer
 as the user running Libra. Do not install the similarly named PyPI project.
 
