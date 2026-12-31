@@ -6,6 +6,7 @@
 //! are refused either way: a question can contain any URL.
 
 use crate::config::Config;
+use crate::search::agent_reach;
 use crate::search::types::SearchResult;
 use regex::Regex;
 use reqwest::redirect::Policy;
@@ -117,13 +118,21 @@ pub fn plan_reads(user_urls: &[String], results: &[SearchResult], budget: usize)
 }
 
 /// Read one batch of URLs together. Failed pages are omitted.
-pub async fn read_url_batch(cfg: &Config, urls: &[String], cancel: &AtomicBool) -> Vec<PageBody> {
+pub async fn read_url_batch(
+    cfg: &Config,
+    urls: &[String],
+    results: &[SearchResult],
+    cancel: &AtomicBool,
+) -> Vec<PageBody> {
     if cancel.load(Ordering::Relaxed) || urls.is_empty() {
         return Vec::new();
     }
     let batch = urls
         .iter()
-        .map(|url| read_one(cfg, url, cancel))
+        .map(|url| {
+            let channel = reader_channel(cfg, url, results);
+            read_one(cfg, url, channel, cancel)
+        })
         .collect::<Vec<_>>();
     futures_util::future::join_all(batch)
         .await
@@ -188,12 +197,34 @@ fn result_from_page(page: &PageBody) -> SearchResult {
     }
 }
 
-async fn read_one(cfg: &Config, url: &str, cancel: &AtomicBool) -> Option<PageBody> {
+fn reader_channel<'a>(cfg: &Config, url: &str, results: &'a [SearchResult]) -> Option<&'a str> {
+    if !cfg.provider_enabled(agent_reach::NAME) {
+        return None;
+    }
+    let key = page_key(url);
+    results
+        .iter()
+        .find(|hit| {
+            hit.provider.as_deref() == Some(agent_reach::NAME) && page_key(&hit.url) == key
+        })?
+        .channel
+        .as_deref()
+}
+
+async fn read_one(
+    cfg: &Config,
+    url: &str,
+    channel: Option<&str>,
+    cancel: &AtomicBool,
+) -> Option<PageBody> {
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
     let url = public_http_url(url)?;
     let pinned = resolve_public_address(&url).await?;
+    if let Some(channel) = channel {
+        return read_agent_result(cfg, &url, pinned, channel, cancel).await;
+    }
     // A server-rendered article is already in the HTML. Obscura is for a thin or
     // blocked response. Its rendered "allow ads" screen must not replace the article.
     let http_page = read_http(cfg, &url, pinned).await;
@@ -220,6 +251,28 @@ async fn read_one(cfg: &Config, url: &str, cancel: &AtomicBool) -> Option<PageBo
     }
     tracing::info!(url = %url, via = "http", chars = page.text.chars().count(), "read page");
     Some(page)
+}
+
+async fn read_agent_result(
+    cfg: &Config,
+    url: &str,
+    pinned: SocketAddr,
+    channel: &str,
+    cancel: &AtomicBool,
+) -> Option<PageBody> {
+    if let Some(text) =
+        agent_reach::read(&cfg.agent_reach_bin, channel, url, cfg.fetch_timeout_secs).await
+        && usable(&text)
+    {
+        return Some(page_from_text(url, &text));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    if resolve_bin(&cfg.obscura_bin).is_some() {
+        return read_obscura(cfg, url).await;
+    }
+    read_http(cfg, url, pinned).await
 }
 
 async fn read_obscura(cfg: &Config, url: &str) -> Option<PageBody> {
@@ -345,7 +398,8 @@ async fn read_http(cfg: &Config, url: &str, pinned: SocketAddr) -> Option<PageBo
             return None;
         }
         return Some(PageBody {
-            url: current_url,
+            // Apply redirected pages to the original, checked discovery URL.
+            url: url.to_string(),
             title,
             text,
         });
@@ -356,7 +410,9 @@ async fn read_http(cfg: &Config, url: &str, pinned: SocketAddr) -> Option<PageBo
 async fn read_body(mut response: reqwest::Response, cap: usize) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     while buf.len() < cap {
-        let chunk = response.chunk().await.ok()??;
+        let Some(chunk) = response.chunk().await.ok()? else {
+            break;
+        };
         let room = cap - buf.len();
         if chunk.len() > room {
             buf.extend_from_slice(&chunk[..room]);
@@ -620,8 +676,10 @@ fn v6_is_public(v6: Ipv6Addr) -> bool {
 
 pub(crate) async fn resolve_public_address(url: &str) -> Option<SocketAddr> {
     let url = url.to_string();
-    tokio::task::spawn_blocking(move || resolve_public_address_blocking(&url))
+    let task = tokio::task::spawn_blocking(move || resolve_public_address_blocking(&url));
+    tokio::time::timeout(Duration::from_secs(5), task)
         .await
+        .ok()?
         .ok()?
 }
 
@@ -646,12 +704,35 @@ fn resolve_public_address_blocking(url: &str) -> Option<SocketAddr> {
     checked_public_addresses(addrs)
 }
 
-fn page_key(url: &str) -> String {
+/// Shared identity for discovery, reading and numbering. Strip tracking but
+/// keep semantic parameters (notably `watch?v=...`) and case-sensitive paths.
+pub(crate) fn page_key(url: &str) -> String {
     let Ok(mut parsed) = Url::parse(url) else {
         return url.trim().trim_end_matches('/').to_ascii_lowercase();
     };
+    let mut params: Vec<_> = parsed
+        .query_pairs()
+        .into_owned()
+        .filter(|(k, _)| {
+            let k = k.to_ascii_lowercase();
+            !k.starts_with("utm_") && !matches!(k.as_str(), "fbclid" | "gclid" | "msclkid")
+        })
+        .collect();
+    params.sort_by(|a, b| a.0.cmp(&b.0));
     parsed.set_fragment(None);
-    parsed.to_string().trim_end_matches('/').to_string()
+    parsed.set_query(None);
+    let mut key = parsed[url::Position::BeforeHost..]
+        .trim_end_matches('/')
+        .to_owned();
+    if !params.is_empty() {
+        key.push('?');
+        key.push_str(
+            &url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(params)
+                .finish(),
+        );
+    }
+    key
 }
 
 fn html_to_text(html: &str, url: &str) -> (String, String) {
@@ -744,6 +825,72 @@ mod tests {
             content: content.map(str::to_string),
             ..SearchResult::default()
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_controls_the_first_reader_and_survives_obscura_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::defaults(dir.path());
+        let agent = dir.path().join("agent-reach");
+        let obscura = dir.path().join("obscura");
+        std::fs::write(&agent, r#"#!/bin/sh
+test "$1 $2" = 'web read' && test "$5" = '--' || exit 1
+echo '{"ok":true,"schema_version":1,"channel":"web","action":"read","items":[{"text":"The preferred reader returned a full page worth of evidence."}]}'
+"#).unwrap();
+        std::fs::write(
+            &obscura,
+            "#!/bin/sh\necho 'The fallback reader returned a full page worth of evidence.'\n",
+        )
+        .unwrap();
+        for exe in [&agent, &obscura] {
+            std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        cfg.agent_reach_bin = agent.to_string_lossy().into();
+        cfg.obscura_bin = obscura.to_string_lossy().into();
+        let url = "https://1.1.1.1/article";
+        let mut result = hit(url, None);
+        result.provider = Some("agent-reach".into());
+        result.channel = Some("web".into());
+        let results = vec![result];
+        assert_eq!(reader_channel(&cfg, url, &results), None);
+        cfg.enabled_providers = vec!["agent-reach".into()];
+        assert_eq!(reader_channel(&cfg, url, &[hit(url, None)]), None);
+        let urls = plan_reads(&[], &results, 1);
+        let cancel = AtomicBool::new(false);
+        let pages = read_url_batch(&cfg, &urls, &results, &cancel).await;
+        assert!(pages[0].text.contains("preferred"));
+        std::fs::write(&agent, "#!/bin/sh\necho 'private diagnostic' >&2\nexit 1\n").unwrap();
+        let pages = read_url_batch(&cfg, &urls, &results, &cancel).await;
+        let enriched = apply_pages(results, &[], &pages);
+        assert!(enriched[0].content.as_ref().unwrap().contains("fallback"));
+        assert_eq!(enriched[0].url, url);
+        assert_eq!(enriched[0].channel.as_deref(), Some("web"));
+        assert_eq!(enriched[0].provider.as_deref(), Some("agent-reach"));
+    }
+
+    #[tokio::test]
+    async fn absent_readers_fall_back_to_pinned_http_and_accept_short_bodies_at_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::defaults(dir.path());
+        cfg.agent_reach_bin = dir.path().join("missing-agent").to_string_lossy().into();
+        cfg.obscura_bin = dir.path().join("missing-obscura").to_string_lossy().into();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pinned = listener.local_addr().unwrap();
+        let url = format!("http://pin-test.invalid:{}/", pinned.port());
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|| async {
+                "A public article from the plain HTTP reader with enough text to cite."
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let page = read_agent_result(&cfg, &url, pinned, "web", &AtomicBool::new(false))
+            .await
+            .unwrap();
+        assert_eq!(page.url, url);
+        assert!(page.text.contains("plain HTTP reader"));
     }
 
     #[test]

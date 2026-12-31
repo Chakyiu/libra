@@ -67,6 +67,9 @@
 }
 
 .source:hover { background: var(--surface); }
+.source:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+.source:not([data-source]) :is(.source__snip, .source__foot) { margin-left: 0; }
+.rail__section[aria-label='Uncited links'] { padding-top: 18px; }
 
 .source.is-lit { background: var(--surface); }
 .source.is-lit::before { background: var(--accent); }
@@ -114,19 +117,18 @@
 .source__foot {
   margin-left: 23px;
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 8px;
   min-width: 0;
 }
 
 .source__domain {
   font-family: var(--font-mono);
-  font-size: calc(10.5 / 15 * 1rem);
+  font-size: calc(11.5 / 15 * 1rem);
   letter-spacing: 0.01em;
   color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
   min-width: 0;
 }
 

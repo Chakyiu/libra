@@ -198,16 +198,16 @@
             <div class="skeleton"><i></i><i></i><i></i></div>
           </div>
 
-          <a class="source is-pending" id="source-1" data-ref="1" data-kind="code" href="#source-1" data-od-id="source-changelog">
+          <a class="source is-pending" id="source-1" data-ref="1" data-kind="code" href="https://github.com/firecracker-microvm/firecracker/blob/main/CHANGELOG.md" data-od-id="source-changelog">
             <div class="source__top"><span class="source__n">1</span><h3 class="source__title">firecracker / CHANGELOG.md</h3></div>
             <p class="source__snip">Release notes covering snapshot/restore changes, ACPI support in the guest, device-model trimming, and the per-release statement on snapshot compatibility.</p>
-            <div class="source__foot"><span class="tag tag--code">Code</span><span class="source__domain">github.com/firecracker-microvm</span></div>
+            <div class="source__foot"><span class="tag tag--code">Code</span><span class="source__domain">github.com · GitHub via Agent-Reach</span></div>
           </a>
 
-          <a class="source is-pending" id="source-2" data-ref="2" data-kind="web" href="#source-2" data-od-id="source-nsdi">
+          <a class="source is-pending" id="source-2" data-ref="2" data-kind="web" href="https://www.usenix.org/conference/nsdi20/presentation/agache" data-od-id="source-nsdi">
             <div class="source__top"><span class="source__n">2</span><h3 class="source__title">Firecracker: Lightweight Virtualization for Serverless Applications</h3></div>
             <p class="source__snip">The original design paper. Source of the baseline boot figure the fleet still quotes, plus the density and jailer isolation model.</p>
-            <div class="source__foot"><span class="tag">Web</span><span class="source__domain">usenix.org · NSDI</span></div>
+            <div class="source__foot"><span class="tag">Web</span><span class="source__domain">usenix.org · Web via Agent-Reach</span></div>
           </a>
 
           <a class="source is-pending" id="source-3" data-ref="3" data-kind="code" href="#source-3" data-od-id="source-uffd">
@@ -335,7 +335,13 @@
     skeletons.hidden = false;
     railCount.textContent = 'retrieving…';
     readLabel.textContent = 'Reading sources';
-    sources.forEach(function (s) { s.classList.add('is-pending'); s.classList.remove('reveal'); });
+    sources.forEach(function (s) {
+      s.classList.add('is-pending');
+      s.classList.remove('reveal');
+      s.querySelector('.source__n').hidden = true;
+    });
+    // The first candidate will become reference 2 after ranking.
+    sources[0].before(sources[1]);
 
     setStage('search', 'active');
     setStage('read', 'idle');
@@ -346,11 +352,11 @@
       setStage('search', 'done');
       setStage('read', 'active');
       skeletons.hidden = true;
-      sources.forEach(function (card, i) {
+      [sources[1], sources[0]].concat(sources.slice(2)).forEach(function (card, i) {
         at(reduced ? 0 : i * 170, function () {
           card.classList.remove('is-pending');
           card.classList.add('reveal');
-          railCount.textContent = (i + 1) + (i === 0 ? ' source' : ' sources');
+          railCount.textContent = (i + 1) + (i === 0 ? ' source' : ' sources') + ' · reading';
           readLabel.textContent = 'Reading ' + (i + 1) + ' of 6';
         });
       });
@@ -358,6 +364,9 @@
 
     /* 2 — generation */
     at(reduced ? 10 : 2100, function () {
+      sources[1].before(sources[0]);
+      sources.forEach(function (s) { s.querySelector('.source__n').hidden = false; });
+      railCount.textContent = '6 sources';
       setStage('read', 'done');
       setStage('write', 'active');
       readLabel.textContent = 'Read 6 sources';

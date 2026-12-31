@@ -201,7 +201,7 @@ export function startRun(opts: {
             patch((t) => ({
               ...t,
               blocks: [...t.blocks, e.block],
-              phase: e.block.type === "references" && t.phase === "search" ? "read" : t.phase,
+              phase: (e.block.type === "references" || e.block.data?.step === "read") && t.phase === "search" ? "read" : t.phase,
             }));
           } else if (e.type === "c") {
             patch((t) => ({ ...t, error: e.message, phase: "error" }));

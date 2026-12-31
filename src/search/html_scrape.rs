@@ -88,6 +88,7 @@ impl SearchProvider for HtmlScrape {
                 .header("accept-language", "en-US,en;q=0.9")
                 .send()
                 .await?
+                .error_for_status()?
                 .text()
                 .await?;
             let kind = q.kind;

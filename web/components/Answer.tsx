@@ -9,11 +9,14 @@ import { fileFromLang, promoteFiles } from "@/lib/files";
 import { MERMAID_INCOMPLETE, markIncompleteMermaid } from "@/lib/mermaidFence";
 import { useLit } from "@/lib/lit";
 import { safeHref } from "@/lib/safeHref";
+import type { SearchResult } from "@/lib/api";
+import { attribution } from "@/lib/sources";
 
 type CiteHandlers = {
   turnKey: string;
   /** web sources available to this answer; citations past it have nothing to point at */
   count: number;
+  sources?: SearchResult[];
   /** memory hits available to this answer */
   memoryCount: number;
   onCite: (key: string) => void;
@@ -39,6 +42,7 @@ function Cite({ token, memory }: { token: string; memory?: boolean }) {
       type="button"
       className={`cite${memory ? " cite--memory" : ""}${lit ? " is-lit" : ""}`}
       aria-label={memory ? `Memory ${n}` : `Source ${n}`}
+      aria-description={memory ? undefined : attribution(ctx.sources?.[n - 1]) || undefined}
       onMouseEnter={() => ctx.onHover(token)}
       onMouseLeave={() => ctx.onHover(null)}
       onFocus={() => ctx.onHover(token)}
@@ -117,9 +121,9 @@ type AnswerProps = CiteHandlers & {
 };
 
 /** The answer column: serif prose whose [n] citations become chips tied to the sources rail. */
-export default function Answer({ text, writing, turnKey, count, memoryCount, onCite, onHover }: AnswerProps) {
+export default function Answer({ text, writing, turnKey, count, sources, memoryCount, onCite, onHover }: AnswerProps) {
   const source = useMemo(() => promoteFiles(markIncompleteMermaid(linkCitations(writing ? trimPartial(text) : text))), [text, writing]);
-  const handlers = useMemo(() => ({ turnKey, count, memoryCount, onCite, onHover }), [turnKey, count, memoryCount, onCite, onHover]);
+  const handlers = useMemo(() => ({ turnKey, count, sources, memoryCount, onCite, onHover }), [turnKey, count, sources, memoryCount, onCite, onHover]);
   return (
     <CiteContext.Provider value={handlers}>
       <article className={`answer${writing ? " is-writing" : ""}`}>

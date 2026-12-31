@@ -84,6 +84,22 @@ export function sourcesOf(blocks: Block[]): SearchResult[] {
 
 export const hasReferences = (blocks: Block[]) => blocks.some((b) => b.type === "references");
 
+export function retrievalTerminal(blocks: Block[]) {
+  const state = blocks.find((b) => b.type === "references")?.data?.terminal;
+  switch (state) {
+    case "empty": return { message: "No sources found. Try different keywords." };
+    case "failed": return { message: "Search failed.", retry: true };
+    case "unavailable": return { message: "No search providers are available.", settings: true };
+    case "unreadable": return { message: "Libra couldn’t read these pages. Try another link." };
+    default: return null;
+  }
+}
+
+export function uncitedLinks(blocks: Block[]): SearchResult[] {
+  const links = blocks.find((b) => b.type === "references")?.data?.links;
+  return Array.isArray(links) ? links : [];
+}
+
 /** Latest retrieval snapshot, or the final citation list once `references` exists. */
 export function previewSourcesOf(blocks: Block[]): SearchResult[] {
   if (hasReferences(blocks)) return sourcesOf(blocks);
@@ -94,15 +110,15 @@ export function previewSourcesOf(blocks: Block[]): SearchResult[] {
   return [];
 }
 
-/** Step named by the latest sources snapshot, else the research loop's current step. */
+/** A new research step can arrive before its first updated snapshot. */
 export function previewStepOf(blocks: Block[]): string {
   for (let i = blocks.length - 1; i >= 0; i--) {
     const block = blocks[i];
-    if (block.type === "sources" && typeof block.data?.step === "string" && block.data.step) {
+    if ((block.type === "sources" || block.type === "research") && typeof block.data?.step === "string" && block.data.step) {
       return block.data.step;
     }
   }
-  return researchOf(blocks).step;
+  return "";
 }
 
 const STEP_VERB: Record<string, string> = {

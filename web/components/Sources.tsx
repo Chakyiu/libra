@@ -4,8 +4,8 @@ import { memo, useMemo, useRef } from "react";
 import type { SearchResult } from "@/lib/api";
 import { host, plural, shortDate } from "@/lib/format";
 import { hover, useLit } from "@/lib/lit";
-import { KIND_CLASS, KIND_LABEL, KIND_TAG, SourceKind, kindOf, kindsIn } from "@/lib/sources";
-import { MemoryItem, Turn, hasReferences, isStreaming, memoriesOf, previewSourcesOf, retrievingStatus } from "@/lib/turn";
+import { KIND_CLASS, KIND_LABEL, KIND_TAG, SourceKind, attribution, kindOf, kindsIn } from "@/lib/sources";
+import { MemoryItem, Turn, hasReferences, isStreaming, memoriesOf, previewSourcesOf, retrievalTerminal, retrievingStatus, uncitedLinks } from "@/lib/turn";
 
 export type KindFilter = SourceKind | "all" | "memory";
 export type SheetState = "closed" | "half" | "full";
@@ -17,22 +17,23 @@ const SourceCard = memo(function SourceCard({
   delay,
 }: {
   source: SearchResult;
-  n: number;
+  n?: number;
   turnKey: string;
   /** stagger (ms) for cards arriving while the answer streams */
   delay?: number;
 }) {
-  const key = `${turnKey}:${n}`;
+  const key = `${turnKey}:${n ?? source.url}`;
   const lit = useLit(key);
   const kind = kindOf(source.url);
   const snippet = (source.snippet || source.content || "").replace(/\s+/g, " ").trim();
   const date = shortDate(source.published_at);
+  const via = attribution(source);
 
   return (
     <a
       className={`source${lit ? " is-lit" : ""}${delay != null ? " reveal" : ""}`}
       style={delay != null ? { animationDelay: `${delay}ms` } : undefined}
-      data-source={key}
+      data-source={n ? key : undefined}
       href={source.url}
       target="_blank"
       rel="noreferrer noopener"
@@ -42,7 +43,7 @@ const SourceCard = memo(function SourceCard({
       onBlur={() => hover(null)}
     >
       <div className="source__top">
-        <span className="source__n">{n}</span>
+        {n && <span className="source__n">{n}</span>}
         <h3 className="source__title">{source.title || host(source.url)}</h3>
       </div>
       {snippet && <p className="source__snip">{snippet}</p>}
@@ -50,6 +51,7 @@ const SourceCard = memo(function SourceCard({
         <span className={KIND_CLASS[kind]}>{KIND_TAG[kind]}</span>
         <span className="source__domain">
           {host(source.url)}
+          {via && ` · ${via}`}
           {date ? ` · ${date}` : ""}
         </span>
       </div>
@@ -118,13 +120,16 @@ type PanelProps = {
 /** Head + list for one turn's sources; the same object sits in the rail and in the narrow-window sheet. */
 export function SourcesPanel({ turn, index, total, kind, onKind, scrollRef, fileNames }: PanelProps) {
   const sources = useMemo(() => previewSourcesOf(turn.blocks), [turn.blocks]);
+  const links = uncitedLinks(turn.blocks);
   const memories = useMemo(() => memoriesOf(turn.blocks), [turn.blocks]);
   const kinds = useMemo(() => kindsIn(sources.map((s) => s.url)), [sources]);
   const streaming = isStreaming(turn.phase);
-  const retrieving = streaming && !hasReferences(turn.blocks);
+  const final = hasReferences(turn.blocks);
+  const retrieving = streaming && !final;
   const waiting = retrieving && sources.length === 0;
-  const shown = kind === "memory" ? [] : sources.map((s, i) => ({ s, n: i + 1 })).filter(({ s }) => kind === "all" || kindOf(s.url) === kind);
-  const shownMemories = kind === "all" || kind === "memory" ? memories : [];
+  const filter = kind === "memory" || (kind !== "all" && kinds.includes(kind) && kinds.length > 1) ? kind : "all";
+  const shown = filter === "memory" ? [] : sources.map((s, i) => ({ s, n: i + 1 })).filter(({ s }) => filter === "all" || kindOf(s.url) === filter);
+  const shownMemories = filter === "all" || filter === "memory" ? memories : [];
   const status = retrieving ? retrievingStatus(turn, sources.length) : plural(shown.length, "source");
 
   return (
@@ -132,7 +137,7 @@ export function SourcesPanel({ turn, index, total, kind, onKind, scrollRef, file
       <div className="rail__head">
         <div className="rail__headline">
           <p className="kicker">Sources</p>
-          <span className="meta">{status}</span>
+          <span className="meta" role="status">{status}</span>
         </div>
         {total > 1 && (
           <p className="rail__for" title={turn.question}>
@@ -141,14 +146,14 @@ export function SourcesPanel({ turn, index, total, kind, onKind, scrollRef, file
         )}
         {kinds.length > 1 && (
           <div className="chips" role="group" aria-label="Filter sources">
-            <button type="button" className="chip" aria-pressed={kind === "all"} onClick={() => onKind("all")}>
+            <button type="button" className="chip" aria-pressed={filter === "all"} onClick={() => onKind("all")}>
               All
             </button>
             {memories.length > 0 && (
               <button type="button" className="chip" aria-pressed={kind === "memory"} onClick={() => onKind("memory")}>Memory</button>
             )}
             {kinds.map((k) => (
-              <button key={k} type="button" className="chip" aria-pressed={kind === k} onClick={() => onKind(k)}>
+              <button key={k} type="button" className="chip" aria-pressed={filter === k} onClick={() => onKind(k)}>
                 {KIND_LABEL[k]}
               </button>
             ))}
@@ -165,7 +170,7 @@ export function SourcesPanel({ turn, index, total, kind, onKind, scrollRef, file
               <i />
             </div>
           ))}
-        {!retrieving && !sources.length && <Empty turn={turn} fileNames={fileNames} />}
+        {!retrieving && !sources.length && !links.length && !retrievalTerminal(turn.blocks) && <Empty turn={turn} fileNames={fileNames} />}
         {shownMemories.length > 0 && (
           <section className="rail__section" aria-label="From memory">
             <p className="rail__section-title">From memory</p>
@@ -173,8 +178,14 @@ export function SourcesPanel({ turn, index, total, kind, onKind, scrollRef, file
           </section>
         )}
         {shown.map(({ s, n }) => (
-          <SourceCard key={`${turn.key}:${n}`} source={s} n={n} turnKey={turn.key} delay={streaming ? (n - 1) * 90 : undefined} />
+          <SourceCard key={`${turn.key}:${s.url}`} source={s} n={final ? n : undefined} turnKey={turn.key} delay={retrieving ? (n - 1) * 90 : undefined} />
         ))}
+        {links.length > 0 && filter === "all" && (
+          <section className="rail__section" aria-label="Uncited links">
+            <p className="rail__section-title">Uncited links</p>
+            {links.map((s) => <SourceCard key={s.url} source={s} turnKey={turn.key} />)}
+          </section>
+        )}
       </div>
     </>
   );

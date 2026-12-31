@@ -21,14 +21,16 @@ const local = {
 };
 const models = ["mock-chat", "mock-embed", "vendor/42"];
 
-async function openProviders(providers = [local]) {
+async function openProviders(providers = [local], search: Partial<Settings> = {}) {
   const container = document.createElement("div");
   const root = createRoot(container);
   const list = vi.fn(async (id: string) => Response.json({ models: id === "local" ? models : ["other"] }));
   const save = vi.fn((settings: Settings) => Response.json(settings));
+  const check = vi.fn(async () => Response.json({ status: "missing" }));
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("fetch", async (url: string, init: RequestInit = {}) => {
-    if (url === "/api/settings" && (init.method ?? "GET") === "GET") return Response.json({ providers });
+    if (url === "/api/settings" && (init.method ?? "GET") === "GET") return Response.json({ providers, ...search });
+    if (url === "/api/search/agent-reach") return check();
     if (url === "/api/settings" && init.method === "PUT") return save(JSON.parse(String(init.body)));
     if (url === "/api/providers/models" && init.method === "POST") return list(JSON.parse(String(init.body)).id);
     throw new Error(`Unexpected request: ${init.method} ${url}`);
@@ -43,7 +45,7 @@ async function openProviders(providers = [local]) {
   await act(() => root.render(<SettingsForm />));
   expect(list).not.toHaveBeenCalled();
   await act(() => buttons("Model providers")[0].click());
-  return { container, list, save, buttons, picker };
+  return { container, list, save, buttons, picker, check };
 }
 
 const options = (select: HTMLSelectElement) => Array.from(select.options, (o) => o.value);
@@ -55,6 +57,59 @@ async function choose(select: HTMLSelectElement, id: string) {
     select.dispatchEvent(new Event("change", { bubbles: true }));
   });
 }
+
+describe("Agent-Reach", () => {
+  it("can turn off the only enabled provider without activating legacy providers", async () => {
+    const { container, buttons, save } = await openProviders([local], { enabledProviders: ["agent-reach"] });
+    await act(() => buttons("Search & sources")[0].click());
+    const toggle = container.querySelector<HTMLInputElement>('input[aria-label="Agent-Reach"]')!;
+    await act(() => toggle.click());
+    expect(container.textContent).toContain("0 of 8 providers on");
+    await act(() => buttons("Save changes")[0].click());
+    expect(save.mock.calls[0][0].enabledProviders).toEqual(["none"]);
+    await act(() => toggle.click());
+    await act(() => buttons("Save changes")[0].click());
+    expect(save.mock.calls[1][0].enabledProviders).toEqual(["agent-reach"]);
+  });
+
+  it("appends once, saves a missing provider, and restores its chosen slot after disabling", async () => {
+    const web = ["brave", "searxng", "duckduckgo", "html-scrape", "exa", "tavily", "firecrawl"];
+    const { container, buttons, save, check } = await openProviders([local], {
+      enabledProviders: [], searchOrder: { web, news: ["searxng"], images: ["brave"], videos: ["searxng"] },
+    });
+    await act(() => buttons("Search & sources")[0].click());
+    expect(check).toHaveBeenCalledTimes(2); // initial section and reopen
+    const toggle = container.querySelector<HTMLInputElement>('input[aria-label="Agent-Reach"]')!;
+    const order = container.querySelector<HTMLInputElement>('input[aria-label="Web search order"]')!;
+    expect(toggle.checked).toBe(false);
+    expect(container.textContent).not.toContain("Skipped until installed.");
+    await act(() => toggle.click());
+    expect(order.value).toBe([...web, "agent-reach"].join(", "));
+    expect(container.textContent).toContain("Skipped until installed.");
+    const first = ["agent-reach", ...web];
+    await act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(order, first.join(", "));
+      order.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(() => buttons("Save changes")[0].click());
+    expect(save.mock.calls[0][0].enabledProviders).toContain("agent-reach");
+    expect(save.mock.calls[0][0].searchOrder.web).toEqual(first);
+    await act(() => toggle.click());
+    await act(() => buttons("Save changes")[0].click());
+    expect(save.mock.calls[1][0].enabledProviders).not.toContain("agent-reach");
+    expect(save.mock.calls[1][0].searchOrder.web).toEqual(first);
+    await act(() => toggle.click());
+    expect(order.value).toBe(first.join(", "));
+    check.mockRejectedValueOnce(new Error("private server error"));
+    await act(() => buttons("Check again")[0].click());
+    expect(container.textContent).toContain("Couldn’t check availability.");
+    expect(container.textContent).not.toContain("private server error");
+    check.mockResolvedValueOnce(Response.json({ status: "ready" }));
+    await act(() => buttons("Check again")[0].click());
+    expect(container.textContent).toContain("Ready");
+    expect(toggle.checked).toBe(true);
+  });
+});
 
 describe("Model providers", () => {
   it("posts once per eligible provider on open and shares each full list between its two pickers", async () => {

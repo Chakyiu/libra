@@ -28,7 +28,7 @@ One binary serves the API and the pre-built UI.
 - **Two lengths.** A short answer leads with the result and stops. A **discussion report** plans 4–6 sections from the same research and writes them one after another — still cited, still one stream.
 - **A research loop you can tune.** `Fast` runs one round of searches, `Balance` adds a follow-up round, `Deep` adds two. The same question, three levels of effort.
 - **Any model you already have.** Ollama, LM Studio, vLLM, OpenAI, OpenRouter, Anthropic, Gemini, or any OpenAI-compatible server — and a different model for the answer, the background chores, and the reranking.
-- **Search that degrades gracefully.** SearxNG, Brave, Tavily, Exa, DuckDuckGo, Bing HTML scraping and Firecrawl, tried in an order you set per result kind. No key? Self-hosted SearxNG works alone.
+- **Search that degrades gracefully.** SearxNG, Brave, Tavily, Exa, DuckDuckGo, Bing HTML scraping, Firecrawl and optional Agent-Reach, tried in an order you set per result kind. No key? Self-hosted SearxNG works alone.
 - **Answers that do things.** Calculator, currency conversion, world clock, weather (Open-Meteo) and stock quotes with charts (Nasdaq) render as blocks above the prose.
 - **Your files and your photos.** Upload `txt`, `md`, `csv`, `pdf`, `docx` or images; documents are chunked, embedded and retrieved by cosine similarity, images go to a vision model.
 - **Video understanding.** Paste a YouTube (`youtube.com`, `youtu.be`) or Bilibili (`bilibili.com`, `b23.tv`) link into a question. The light model chooses how many frames to read (up to 120 for cost control), and Libra spaces them across the full video instead of stopping at the first 120 seconds. The configured vision-capable answer model reads those frames one at a time and uses the readings to answer the request — a summary is organized around the video's content and progression rather than a frame-by-frame description. The extraction timeout is the video duration plus 120 seconds. It prefers a video stream up to 640 px wide and falls back to other playable formats when necessary, including portrait videos. `yt-dlp` and `ffmpeg` must be on `PATH`.
@@ -92,7 +92,7 @@ like one you asked for. Prompt jobs skip memory.
 | cache | none | Redis: search results, Discover articles, currency rates |
 | research loop | native tool-calling, 2–25 iterations | plan the queries, then 1, 2 or 3 search rounds (fast, balance, deep) |
 | providers | OpenAI/Anthropic/Gemini/Groq/Ollama/… | OpenAI-compatible (incl. OpenRouter, Ollama, LM Studio), Anthropic, Gemini |
-| search | SearxNG only | SearxNG, Brave, Tavily, Exa, DuckDuckGo, Bing HTML scrape, Firecrawl — per-kind ordered fallback |
+| search | SearxNG only | SearxNG, Brave, Tavily, Exa, DuckDuckGo, Bing HTML scrape, Firecrawl and optional Agent-Reach — per-kind ordered fallback |
 | UI | full React app | lean Next.js app, statically exported and served by the Rust binary |
 
 The research loop is the main behavioural deviation. Upstream drives a multi-iteration agent
@@ -100,9 +100,11 @@ through native tool calls, which needs a strong model. Libra instead asks the **
 to search first, runs those queries, then asks it what to search next. Balance does one follow-up
 round, Deep does two, Fast stops after the first. The fast model then drops sources that cannot
 help, the **rerank** model orders what remains, and Libra reads the question's links and
-those sources before the **answer** model writes. [Obscura](https://github.com/h4ckf0r0day/obscura)
-does that read when it is installed: it runs the page's scripts and, in a stealth build, fetches
-with a browser-like TLS fingerprint. Without the binary, Libra falls back to a plain HTTP fetch.
+those sources before the **answer** model writes. When Agent-Reach found the source, that
+CLI reads first. Other pages use a plain HTTP fetch when the HTML is already a document,
+then [Obscura](https://github.com/h4ckf0r0day/obscura) when it is installed: it runs the
+page's scripts and, in a stealth build, fetches with a browser-like TLS fingerprint.
+Without the binary, Libra keeps the HTTP result.
 
 Three model slots, so a 7B local model can plan and filter while a bigger one writes:
 
@@ -119,18 +121,11 @@ export LIBRA_AUTH_TOKEN="$(openssl rand -hex 24)"
 docker compose up --build          # UI + API on http://localhost:3001 (published on loopback only)
 ```
 
-The same file also names a published image (`chakyiu/libra`), so a checkout is not required to
-run it — pull the released image instead of building one:
-
-```bash
-export LIBRA_AUTH_TOKEN="$(openssl rand -hex 24)"
-docker compose pull && docker compose up --no-build
-```
+Compose names `chakyiu/libra:0.1.0` as the default image. Docker Hub currently has no
+`chakyiu/libra` repository, so build from this checkout. Set `LIBRA_IMAGE` to run a local
+or custom image instead of that default.
 
 At startup, if the entrypoint already runs as uid 10001, it skips ownership changes and starts Libra when `/data` is writable. Otherwise it repairs `/data` for uid 10001 as root, then drops privileges before starting Libra. This handles fresh and existing named volumes and writable bind mounts without a separate host-side chown step. On bind mounts, the root initialization path changes the host directory and its contents to uid/gid 10001. A root-owned bind mount must allow chown/chmod; when running as uid 10001, a restricted mount must already be writable by that uid. The entrypoint exits with a `/data`-specific error if it cannot proceed. For read-only or ownership-restricted mounts, make the host directory writable and owned by uid/gid 10001, or use a writable mount that permits the root initialization.
-
-`LIBRA_IMAGE=chakyiu/libra:<tag> docker compose pull && LIBRA_IMAGE=chakyiu/libra:<tag> docker compose up --no-build`
-pins a version other than the one in `docker-compose.yml`.
 
 Compose requires an auth token and publishes port 3001 only on loopback. A fresh instance has no model
 providers: open **`http://localhost:3001/settings/?tab=providers`**, add one (Ollama, OpenAI,
@@ -160,6 +155,38 @@ Redis is optional. If `REDIS_URL` is unreachable the service logs a warning and 
 disabled; `REDIS_DISABLED=1` skips the connection attempt entirely. SearxNG and every search key are
 optional too — a provider is skipped when it has no key, is disabled, or returns nothing, and the
 first provider that yields results wins.
+
+### Optional Agent-Reach
+
+An image built from this checkout includes [Agent-Reach v1.6.3](https://github.com/Panniantong/Agent-Reach/releases/tag/v1.6.3).
+Docker Hub currently has no `chakyiu/libra` repository.
+For a native server, install the official release wheel with `uv` and Python 3.10 or newer
+as the user running Libra. Do not install the similarly named PyPI project.
+
+```sh
+uv tool install 'https://github.com/Panniantong/Agent-Reach/releases/download/v1.6.3/agent_reach-1.6.3-py3-none-any.whl#sha256=41479c337b8e5536bce79390ef505f2c0dfaf4b45caec398865a7318313010f2'
+uv tool install bilibili-cli==0.6.2   # supplies bili for public Bilibili search
+```
+
+Put both executables on the server’s `PATH` (or set `AGENT_REACH_BIN` to the absolute
+path of `agent-reach`). No setup, login, browser profile or tokens are needed. The
+browser talks only to Libra: Settings checks the CLI through `/api/search/agent-reach`,
+and search and reading run on the server. In
+**Settings → Search & sources**, turn on Agent-Reach and save. It starts off, and its
+first enable adds `agent-reach` at the end of the Web order. Move that ID earlier
+to prefer it. Turning it off skips discovery and reading but keeps its place.
+
+When reached, this provider sends the search query to public web (Exa), YouTube,
+GitHub and Bilibili search. V2EX has no native keyword search: Libra restricts a
+web query to V2EX topics and uses the V2EX API reader. Web reads send public
+URLs to Jina or Exa. Video results use descriptions and page text, not frame
+analysis. Pasting a video link still uses the separate video pipeline. A missing
+CLI or a failed search falls through to the next eligible provider. For a source
+Agent-Reach found, Libra reads with that CLI first; a failed read uses Obscura,
+or HTTP when Obscura is absent. Other pages keep the usual HTTP or Obscura read.
+Duplicate URLs are dropped before numbering. Source cards and citation buttons keep
+the discovery label, such as `YouTube via Agent-Reach`, even when a later reader
+opens the page. Public services can rate-limit requests.
 
 ## Memory
 
@@ -440,6 +467,7 @@ multi-user auth in front of it with a reverse proxy.
 | `DELETE /api/memories` | clear every memory, including automatic summaries → `{deleted}` |
 | `POST /api/memories/reindex` | rebuild empty or stale embeddings with the current embedding model → `{reindexed, updated, total}`. Refused when no embedding model is set |
 | `GET /api/search?q=&kind=web\|news\|images\|videos` | raw provider results (Redis cached) |
+| `GET /api/search/agent-reach` | server CLI capability check, independent of enablement: `status` is `ready`, `missing` or `unknown` |
 | `GET /api/suggestions?q=` | search autocomplete |
 | `GET /api/discover?topic=tech\|finance\|art\|sports\|entertainment` | recent news for that topic; a story opens a thread that summarises its URL |
 | `POST /api/generate/image` | `{prompt}` → base64 image (needs an image model) |
@@ -460,6 +488,7 @@ SSE frames are `data: {...}` with `type`: `id` (chat id), `b` (block), `t` (reas
 `c` (error), `e` (end). Blocks are `{type, message, data}` — `answered`, `widget`, `weather`,
 `stocks`, `calculation`, `time`, `research`, `sources`, `references`, `images`, `videos`, `related`, `memory`, `message`.
 A `sources` block is the candidate list so far (`data.web`, plus `data.step`: `search`, `filter`, `rerank`, or `read`). The sources rail uses the latest snapshot while retrieval is running. The later `references` block is the citation list.
+Only `references.data.web` is numbered. Optional `provider` and `channel` identify discovery, not the reader. `data.links` holds uncited destinations and `data.terminal` can be `empty`, `failed`, `unavailable` or `unreadable` when retrieval ends without evidence.
 A `memory` block lists the recalled items with `n`, `id`, `kind` (`fact` or `auto`), `title`, and `content`.
 
 Every `/api` route rejects with `401` when `LIBRA_AUTH_TOKEN` is set and the bearer token is
@@ -482,10 +511,10 @@ src/
   cache.rs           Redis wrapper; degrades to a no-op
   blocks.rs          the block protocol streamed to the UI
   llm/               openai-compatible, anthropic, gemini; SSE + JSON extraction
-  search/            provider trait + 7 providers + fallback router with Redis cache
+  search/            provider trait + 8 providers + fallback router with Redis cache
   memory.rs          extract short summaries, embed, recall; never used for search planning
   pipeline/          ask(): classify → widgets → plan → rounds → filter → rerank → read pages → answer (or report) → suggestions
-  fetch.rs           read cited pages with Obscura, or a plain HTTP fetch when it is not installed
+  fetch.rs           read cited pages; Agent-Reach discoveries use that CLI first, then Obscura or HTTP
   automator/         cron schedules, the msb call that starts one microVM per run, run history, webhooks,
                      and a helper that turns one sentence into a saved job
   notify.rs          Telegram Bot API: announce a finished run, list the chats that messaged the bot, test send

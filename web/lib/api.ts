@@ -6,6 +6,8 @@ export type SearchResult = {
   image?: string | null;
   thumbnail?: string | null;
   source: string;
+  provider?: string | null;
+  channel?: string | null;
   published_at?: string | null;
   author?: string | null;
   score?: number | null;
@@ -191,6 +193,11 @@ export async function api<T = any>(path: string, init?: RequestInit): Promise<T>
   }
   setLocked(false);
   return res.status === 204 ? (undefined as T) : res.json();
+}
+
+export async function agentReachStatus(signal: AbortSignal) {
+  const { status } = await api<{ status: string }>("/api/search/agent-reach", { signal, cache: "no-store" });
+  return status === "ready" || status === "missing" ? status : "unknown";
 }
 
 export const putJson = <T = any>(path: string, body: unknown) =>

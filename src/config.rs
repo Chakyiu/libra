@@ -51,6 +51,8 @@ pub struct Config {
     pub search_order_news: Vec<String>,
     pub search_order_images: Vec<String>,
     pub search_order_videos: Vec<String>,
+    /// Server-only, never taken from a settings patch.
+    pub agent_reach_bin: String,
 
     pub searxng_url: String,
     pub searxng_user: String,
@@ -210,6 +212,8 @@ impl Config {
             search_order_news: vec!["searxng".into(), "brave".into(), "duckduckgo".into()],
             search_order_images: vec!["searxng".into(), "brave".into(), "html-scrape".into()],
             search_order_videos: vec!["searxng".into()],
+            agent_reach_bin: std::env::var("AGENT_REACH_BIN")
+                .unwrap_or_else(|_| "agent-reach".into()),
             searxng_url: std::env::var("SEARXNG_API_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:8080".into()),
             searxng_user: std::env::var("SEARXNG_USER").unwrap_or_else(|_| "libra".into()),
@@ -463,6 +467,16 @@ impl Config {
             pick("images", &mut self.search_order_images);
             pick("videos", &mut self.search_order_videos);
         }
+        self.ensure_agent_reach_slot();
+    }
+
+    fn ensure_agent_reach_slot(&mut self) {
+        let mut seen = false;
+        self.search_order_web
+            .retain(|p| p != "agent-reach" || !std::mem::replace(&mut seen, true));
+        if !seen && self.provider_enabled("agent-reach") {
+            self.search_order_web.push("agent-reach".into());
+        }
     }
 
     /// Search and server settings only. Model providers and the models picked from them live in
@@ -507,6 +521,7 @@ impl Config {
         if let Ok(v) = std::env::var("VIDEO_SEARCH_ORDER") {
             self.search_order_videos = split_list(&v);
         }
+        self.ensure_agent_reach_slot();
     }
 
     /// The search and Telegram keys are also saved in settings.json, and a blank variable must
@@ -585,7 +600,8 @@ impl Config {
 
     pub fn provider_enabled(&self, name: &str) -> bool {
         if self.enabled_providers.is_empty() {
-            return true;
+            // Legacy "all" and reset never opt a server into the public CLI.
+            return name != "agent-reach";
         }
         self.enabled_providers.iter().any(|p| p == name)
     }
@@ -709,6 +725,42 @@ mod tests {
         cfg.apply_text_env(|k| (k == "BRAVE_API_KEY").then(|| " env-brave ".to_string()));
         assert_eq!(cfg.brave_api_key, "env-brave");
         assert_eq!(cfg.exa_api_key, "saved-exa");
+    }
+
+    #[test]
+    fn agent_reach_is_opt_in_and_keeps_its_web_slot() {
+        let mut cfg = Config::defaults(&PathBuf::from("/tmp/libra-test"));
+        assert!(!cfg.provider_enabled("agent-reach"));
+        let original = vec![
+            "brave",
+            "searxng",
+            "html-scrape",
+            "duckduckgo",
+            "exa",
+            "firecrawl",
+            "tavily",
+        ];
+        cfg.apply_settings(
+            &serde_json::json!({"enabledProviders": [], "searchOrder":{"web": original}}),
+        );
+        assert!(!cfg.provider_enabled("agent-reach"));
+        assert!(cfg.provider_enabled("brave"));
+        let enable = serde_json::json!({"enabledProviders":["agent-reach", "brave"]});
+        cfg.apply_settings(&enable);
+        cfg.apply_settings(&enable);
+        assert_eq!(&cfg.search_order_web[..7], original);
+        assert_eq!(&cfg.search_order_web[7..], ["agent-reach"]);
+        cfg.apply_settings(
+            &serde_json::json!({"searchOrder":{"web":["agent-reach","brave","agent-reach"]}}),
+        );
+        cfg.apply_settings(&serde_json::json!({"enabledProviders":["brave"]}));
+        assert!(!cfg.provider_enabled("agent-reach"));
+        let mut restored = Config::defaults(&PathBuf::from("/tmp/libra-test"));
+        restored.apply_settings(&cfg.settings_json());
+        restored.apply_settings(&enable);
+        assert_eq!(restored.search_order_web, ["agent-reach", "brave"]);
+        restored.apply_settings(&serde_json::json!({"enabledProviders":[]}));
+        assert!(!restored.provider_enabled("agent-reach"));
     }
 
     #[test]
