@@ -42,11 +42,24 @@ pub struct Block {
 }
 
 impl Block {
-    pub fn references(results: Vec<SearchResult>) -> Self {
+    /// Only `web` is numbered or sent to the writer. `links` have no usable
+    /// evidence; `terminal` is a stable state code, never a provider error.
+    pub fn references(
+        results: &[SearchResult],
+        links: &[SearchResult],
+        terminal: Option<&str>,
+    ) -> Self {
+        let mut data = json!({ "web": results });
+        if !links.is_empty() {
+            data["links"] = json!(links);
+        }
+        if let Some(state) = terminal {
+            data["terminal"] = json!(state);
+        }
         Self {
             block_type: BlockType::References,
             message: "references".into(),
-            data: Some(json!({ "web": results })),
+            data: Some(data),
             extra: None,
         }
     }

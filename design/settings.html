@@ -242,7 +242,7 @@
         <nav class="settings__nav" data-od-id="settings-nav" role="tablist" aria-orientation="vertical">
           <p class="kicker">Instance</p>
           <ul>
-            <li><button role="tab" aria-selected="true" data-tab="connectors" data-od-id="tab-connectors">Index &amp; connectors</button></li>
+            <li><button role="tab" aria-selected="true" data-tab="connectors" data-od-id="tab-connectors">Search &amp; sources</button></li>
             <li><button role="tab" aria-selected="false" data-tab="answering" data-od-id="tab-answering">Answering</button></li>
             <li><button role="tab" aria-selected="false" data-tab="appearance" data-od-id="tab-appearance">Reading &amp; appearance</button></li>
             <li><button role="tab" aria-selected="false" data-tab="access" data-od-id="tab-access">Access &amp; retention</button></li>
@@ -253,23 +253,31 @@
           <!-- ── connectors ── -->
           <section class="panel" id="panel-connectors" role="tabpanel" data-od-id="panel-connectors">
             <header>
-              <p class="kicker">41,208 documents · last sync 14m ago</p>
-              <h2>Index &amp; connectors</h2>
-              <p>Libra only answers from what you let it index. Everything below runs on this host — nothing is sent to a third party unless you add a remote model.</p>
+              <h2>Search &amp; sources</h2>
+              <p>Libra asks these providers in the order below and keeps the first one that comes back with results. Keys stay on this host.</p>
             </header>
 
             <div class="srow srow--connector" data-od-id="connector-web">
               <span class="conn-icon"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.2 9h17.6M3.2 15h17.6M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg></span>
               <div>
-                <p class="srow__label">Public web pages</p>
-                <p class="srow__help">Allowlisted domains, crawled nightly. 18,440 pages · 412 excluded by robots.</p>
+                <p class="srow__label">Agent-Reach</p>
+                <p class="srow__help">Search and read public pages on the web, YouTube, GitHub, V2EX and Bilibili. No sign-in required.</p>
+                <p class="srow__help"><span id="reach-status" role="status">Checking…</span> <button type="button" class="btn btn--quiet" id="reach-check">Check again</button></p>
               </div>
               <div class="srow__control">
-                <button class="btn btn--quiet">Re-crawl</button>
-                <input class="switch" type="checkbox" checked aria-label="Enable web connector">
+                <input class="switch" id="reach" type="checkbox" aria-label="Agent-Reach">
               </div>
             </div>
 
+            <div class="srow">
+              <div>
+                <p class="srow__label">Web fallback order</p>
+                <p class="srow__help">Libra tries providers in order. Move Agent-Reach up to try it earlier.</p>
+              </div>
+              <div class="srow__control">
+                <input id="web-order" type="text" aria-label="Web search order" value="searxng, brave, duckduckgo, html-scrape, exa, tavily, firecrawl">
+              </div>
+            </div>
             <div class="srow srow--connector" data-od-id="connector-docs">
               <span class="conn-icon"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M5 4.5h9l5 5V19a.5.5 0 0 1-.5.5h-13A.5.5 0 0 1 5 19V4.5Z"/><path d="M14 4.5V10h5M8.5 14h7M8.5 17h4.5"/></svg></span>
               <div>
@@ -527,6 +535,32 @@
 <script>
 (function () {
   'use strict';
+
+  var reach = document.getElementById('reach');
+  var order = document.getElementById('web-order');
+  var status = document.getElementById('reach-status');
+  var missing = false;
+  function showMissing() {
+    status.textContent = 'Agent-Reach CLI not found on the Libra server. Install it there, then check again.' + (reach.checked ? ' Skipped until installed.' : '');
+  }
+  reach.addEventListener('change', function () {
+    if (reach.checked && !order.value.split(/\s*,\s*/).includes('agent-reach')) order.value += ', agent-reach';
+    if (missing) showMissing();
+  });
+  async function checkReach() {
+    missing = false;
+    status.textContent = 'Checking…';
+    try {
+      var response = await fetch('/api/search/agent-reach', {cache:'no-store', signal:AbortSignal.timeout(6000)});
+      var data = response.ok && await response.json();
+      missing = data.status === 'missing';
+      if (missing) return showMissing();
+      if (data.status === 'ready') { status.textContent = 'Ready'; return; }
+    } catch (_) {}
+    status.textContent = 'Couldn’t check availability.';
+  }
+  document.getElementById('reach-check').addEventListener('click', checkReach);
+  checkReach();
 
   /* tabs */
   var tabs = document.querySelectorAll('.settings__nav button');

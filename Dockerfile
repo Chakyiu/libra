@@ -19,8 +19,16 @@ RUN cargo build --release
 # ---------- runtime ----------
 FROM debian:bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg \
+ && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg python3 \
  && rm -rf /var/lib/apt/lists/*
+# Agent-Reach's official wheel (not the similarly named PyPI project).
+# Its YouTube reader uses a private Python yt-dlp; Libra's video analysis
+# continues to use the standalone binary below. Public Bilibili search needs bili.
+COPY --from=ghcr.io/astral-sh/uv:0.12.1 /uv /usr/local/bin/uv
+RUN set -eu; \
+    export UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin UV_NO_CACHE=1 UV_PYTHON=/usr/bin/python3; \
+    uv tool install 'https://github.com/Panniantong/Agent-Reach/releases/download/v1.6.3/agent_reach-1.6.3-py3-none-any.whl#sha256=41479c337b8e5536bce79390ef505f2c0dfaf4b45caec398865a7318313010f2'; \
+    uv tool install bilibili-cli==0.6.2
 ARG YT_DLP_VERSION=2026.12.06
 RUN set -eu; \
     arch="$(dpkg --print-architecture)"; \
@@ -113,6 +121,9 @@ RUN groupadd -g 10001 libra \
 COPY docker/entrypoint.sh /usr/local/bin/libra-entrypoint
 RUN chmod 755 /usr/local/bin/libra-entrypoint
 ENV HOME=/home/libra
+USER libra
+RUN test -x /usr/local/bin/bili && agent-reach channels web youtube github v2ex bilibili >/dev/null
+USER root
 
 ENV PORT=3001 \
     LIBRA_DATA_DIR=/data \

@@ -105,6 +105,7 @@ impl SearchProvider for Brave {
                     width: r["width"].as_i64(),
                     height: r["height"].as_i64(),
                     source: "brave".into(),
+                    ..Default::default()
                 })
                 .filter(|r| !r.url.is_empty())
                 .collect();

@@ -39,7 +39,14 @@ impl SearchProvider for DuckDuckGo {
             if let Some(c) = &q.country {
                 url.push_str(&format!("&kl={c}-us"));
             }
-            let html = self.http.get(&url).send().await?.text().await?;
+            let html = self
+                .http
+                .get(&url)
+                .send()
+                .await?
+                .error_for_status()?
+                .text()
+                .await?;
             let results = parse_html(&html, |doc| {
                 let mut out = Vec::new();
                 for node in select(doc, "div.result div.result__body > :not(.result__extras)") {
@@ -54,8 +61,11 @@ impl SearchProvider for DuckDuckGo {
                         .unwrap_or_default();
                     let snippet = text_of(&node, "a.result__snippet");
                     let mut link = title.1;
-                    if let Some(rest) = link.strip_prefix("https://duckduckgo.com/l/?uddg=") {
-                        link = urldecode(rest);
+                    if let Some(rest) = link
+                        .trim_start_matches("https:")
+                        .strip_prefix("//duckduckgo.com/l/?uddg=")
+                    {
+                        link = urldecode(rest.split('&').next().unwrap_or_default());
                     }
                     if !link.is_empty() {
                         out.push(SearchResult {

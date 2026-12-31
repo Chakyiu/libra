@@ -51,8 +51,13 @@ pub struct SearchResult {
     pub width: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<i64>,
-    /// Which provider produced it (also used as the citation label).
+    /// Upstream engine (e.g. SearxNG may return an engine other than itself).
     pub source: String,
+    /// Discovery provenance; absent on user links and older stored turns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -8,7 +8,7 @@ import FetchedModelSelect from "@/components/FetchedModelSelect";
 import { CodeIcon, FlameIcon, GlobeIcon, PlusIcon, SearchIcon, ShieldIcon } from "@/components/icons";
 import { useInstance } from "@/components/instance";
 import { useThreads } from "@/components/threads";
-import { Chat, Provider, Settings, api, deleteChat, putJson } from "@/lib/api";
+import { Chat, Provider, Settings, agentReachStatus, api, deleteChat, putJson } from "@/lib/api";
 import { modelLabel, plural } from "@/lib/format";
 import { canListModels } from "@/lib/providerModels";
 import { LEADING_MAX, LEADING_MIN, PREF_DEFAULTS, SIZE_MAX, SIZE_MIN, setPref, usePref } from "@/lib/prefs";
@@ -38,6 +38,7 @@ const SEARCH_PROVIDERS: {
   { id: "firecrawl", label: "Firecrawl", help: "Search that also scrapes the pages it finds.", Icon: FlameIcon, key: "firecrawlApiKey" },
   { id: "duckduckgo", label: "DuckDuckGo", help: "No key. Reads the HTML results page, so it can be rate-limited.", Icon: GlobeIcon },
   { id: "html-scrape", label: "Bing (HTML)", help: "No key. Scrapes Bing’s results pages — the fallback of last resort.", Icon: CodeIcon },
+  { id: "agent-reach", label: "Agent-Reach", help: "Search and read public pages on the web, YouTube, GitHub, V2EX and Bilibili. No sign-in required.", Icon: GlobeIcon },
 ];
 
 const ORDER: { kind: "web" | "news" | "images" | "videos"; label: string }[] = [
@@ -262,6 +263,41 @@ function ModelSelect({
 
 type SetField = <K extends keyof Settings>(key: K, value: Settings[K]) => void;
 
+const AVAILABILITY = {
+  checking: "Checking…",
+  ready: "Ready",
+  unknown: "Couldn’t check availability.",
+  missing: "Agent-Reach CLI not found on the Libra server. Install it there, then check again.",
+};
+
+function AgentReachCheck({ enabled }: { enabled: boolean }) {
+  const [status, setStatus] = useState<keyof typeof AVAILABILITY>("checking");
+  const [check, setCheck] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 6000);
+    let active = true;
+    setStatus("checking");
+    agentReachStatus(controller.signal)
+      .then((result) => { if (active) setStatus(result); })
+      .catch(() => { if (active) setStatus("unknown"); })
+      .finally(() => window.clearTimeout(timer));
+    return () => {
+      active = false;
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [check]);
+  return (
+    <div className="srow__check srow__help">
+      <span role="status">{AVAILABILITY[status]}{status === "missing" && enabled ? " Skipped until installed." : ""}</span>
+      <button type="button" className="linkish" aria-disabled={status === "checking"} onClick={() => status !== "checking" && setCheck(check + 1)}>
+        Check again
+      </button>
+    </div>
+  );
+}
+
 function SearchPanel({
   s,
   set,
@@ -275,15 +311,21 @@ function SearchPanel({
   redis?: boolean;
   reader?: string;
 }) {
-  const enabled = s.enabledProviders?.length ? s.enabledProviders : providerNames;
+  // [] is the legacy default. ["none"] is an explicit empty allow-list, so
+  // switching the last provider off never silently enables seven others.
+  const enabled = s.enabledProviders?.length
+    ? s.enabledProviders.filter((id) => id !== "none")
+    : providerNames.filter((id) => id !== "agent-reach");
   const on = (id: string) => enabled.includes(id);
   const onCount = providerNames.filter(on).length;
 
   const toggle = (id: string, value: boolean) => {
-    let next = value ? Array.from(new Set([...enabled, id])) : enabled.filter((x) => x !== id);
-    // an empty list means "all of them", so turning every provider back on clears it
-    if (providerNames.every((p) => next.includes(p))) next = [];
-    set("enabledProviders", next);
+    const next = value ? Array.from(new Set([...enabled, id])) : enabled.filter((x) => x !== id);
+    const web = s.searchOrder?.web ?? [];
+    if (id === "agent-reach" && value && !web.includes(id)) {
+      set("searchOrder", { ...s.searchOrder, web: [...web, id] });
+    }
+    set("enabledProviders", next.length ? next : ["none"]);
   };
 
   return (
@@ -304,6 +346,7 @@ function SearchPanel({
           <div>
             <p className="srow__label">{label}</p>
             <p className="srow__help">{help}</p>
+            {id === "agent-reach" && <AgentReachCheck enabled={on(id)} />}
           </div>
           <div className="srow__control">
             {id === "searxng" && (
@@ -322,14 +365,14 @@ function SearchPanel({
             {key && (
               <input type="password" value={s[key] ?? ""} onChange={(e) => set(key, e.target.value)} placeholder="API key" aria-label={`${label} API key`} autoComplete="off" />
             )}
-            <Switch checked={on(id)} onChange={(v) => toggle(id, v)} label={`Use ${label}`} disabled={on(id) && onCount === 1} />
+            <Switch checked={on(id)} onChange={(v) => toggle(id, v)} label={id === "agent-reach" ? label : `Use ${label}`} />
           </div>
         </div>
       ))}
 
       <p className="kicker panel__sub">Fallback order</p>
       {ORDER.map(({ kind, label }) => (
-        <Row key={kind} label={label} help={kind === "web" ? "Provider ids, tried left to right." : undefined}>
+        <Row key={kind} label={label} help={kind === "web" ? "Libra tries providers in order. Move Agent-Reach up to try it earlier." : undefined}>
           <ListInput
             mono
             label={`${label} search order`}

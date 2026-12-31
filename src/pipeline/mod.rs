@@ -4,8 +4,8 @@ use crate::db::{ChatMessage, Db};
 use crate::error::LibraError;
 use crate::llm::{self, ChatRequest, Delta, Llm, Msg};
 use crate::prompts;
-use crate::search::SearchHub;
 use crate::search::types::{SearchKind, SearchQuery, SearchResponse, SearchResult};
+use crate::search::{SearchHub, SearchOutcome, merge_buckets};
 use crate::state::Event;
 use reqwest::Client;
 use serde::Deserialize;
@@ -1229,7 +1229,8 @@ impl Pipeline {
             };
 
         // 5. search. The light model decides the queries first, then runs one or more rounds.
-        let mut web = SearchResponse::default();
+        let mut web = Vec::new();
+        let mut outcome = SearchOutcome::Unavailable;
         let mut news = SearchResponse::default();
         let mut images = SearchResponse::default();
         let mut videos = SearchResponse::default();
@@ -1242,7 +1243,7 @@ impl Pipeline {
         if run_search {
             // Clone the flag so the research future can borrow `turn` while `cut` waits on stop.
             let stop = turn.cancel.clone();
-            let (results, queries) = match cut(
+            let (results, queries, web_outcome) = match cut(
                 &stop,
                 &tx,
                 self.research(
@@ -1263,7 +1264,8 @@ impl Pipeline {
                 Err(_) => return self.give_up(&turn, &answer, &blocks, &tx).await,
             };
             search_queries = queries;
-            web.results = results;
+            web = results;
+            outcome = web_outcome;
             if self.halt(&turn, &answer, &blocks, &tx).await {
                 return;
             }
@@ -1271,16 +1273,18 @@ impl Pipeline {
             if cfg.enable_fresh_search
                 && req.filters.freshness.as_deref().unwrap_or("noLimit") != "noLimit"
             {
-                news = match cut(
+                let (found, news_outcome) = match cut(
                     &turn.cancel,
                     &tx,
-                    self.search.run(SearchKind::News, &mut base.clone()),
+                    self.search.run_tracked(SearchKind::News, &mut base.clone()),
                 )
                 .await
                 {
                     Ok(found) => found,
                     Err(_) => return self.give_up(&turn, &answer, &blocks, &tx).await,
                 };
+                news = found;
+                outcome = outcome.max(news_outcome);
             }
             if (cls.needs_image_results || photo_lookup.is_some()) && cfg.enable_image_search {
                 images = match cut(
@@ -1312,7 +1316,7 @@ impl Pipeline {
         }
 
         // 6. The fast model drops sources that cannot help. The rerank model then orders what remains.
-        let mut candidates = dedupe(web.results, news.results);
+        let mut candidates = dedupe(web, news.results);
         if run_search {
             self.publish_sources(
                 &turn,
@@ -1415,10 +1419,14 @@ impl Pipeline {
 
         // Search returns snippets. Read the question's own links and the sources
         // that survived reranking so the answer is written from the page.
+        let mut attempted_reads = false;
+        let mut unread_links = Vec::new();
         if !from_history && document_context.is_none() && video_sample.is_none() && cfg.read_pages {
             let user_urls = crate::fetch::user_urls(&[&req.query, &search_query]);
             let budget = page_budget(depth, cfg.fetch_page_limit);
-            if !crate::fetch::plan_reads(&user_urls, &candidates, budget).is_empty() {
+            let targets = crate::fetch::plan_reads(&user_urls, &candidates, budget);
+            if !targets.is_empty() {
+                attempted_reads = true;
                 let note = Block::research(
                     depth.as_str(),
                     depth.rounds(),
@@ -1434,13 +1442,12 @@ impl Pipeline {
                     return;
                 }
                 let cancel = turn.cancel.token();
-                let targets = crate::fetch::plan_reads(&user_urls, &candidates, budget);
                 let mut pages = Vec::new();
                 for chunk in targets.chunks(crate::fetch::READ_BATCH) {
                     let batch = match cut(
                         &turn.cancel,
                         &tx,
-                        crate::fetch::read_url_batch(&cfg, chunk, &cancel),
+                        crate::fetch::read_url_batch(&cfg, chunk, &candidates, &cancel),
                     )
                     .await
                     {
@@ -1465,12 +1472,36 @@ impl Pipeline {
                     }
                 }
                 candidates = crate::fetch::apply_pages(candidates, &user_urls, &pages);
+                for url in user_urls {
+                    if !candidates
+                        .iter()
+                        .any(|r| crate::fetch::page_key(&r.url) == crate::fetch::page_key(&url))
+                    {
+                        unread_links.push(SearchResult {
+                            url,
+                            ..Default::default()
+                        });
+                    }
+                }
                 if self.halt(&turn, &answer, &blocks, &tx).await {
                     return;
                 }
             }
         }
 
+        // A usable snippet is evidence even if page enrichment failed. A
+        // bare link or title is not. Partition before assigning any numbers.
+        let (candidates, links): (Vec<_>, Vec<_>) = candidates.into_iter().partition(has_evidence);
+        unread_links.extend(links);
+        let terminal = ((run_search || attempted_reads)
+            && candidates.is_empty()
+            && widget_blocks.is_empty()
+            && memory_hits.is_empty()
+            && pictures.is_empty()
+            && video_sample.is_none()
+            && images.results.is_empty()
+            && videos.results.is_empty())
+        .then(|| retrieval_terminal(outcome, attempted_reads));
         let references = if from_history {
             "No new web search. Use the previous answer below as the text to work from.".into()
         } else if candidates.is_empty() && !clocked.is_empty() {
@@ -1484,9 +1515,16 @@ impl Pipeline {
             Self::emit_block(&tx, memory_block);
         }
         if !from_history {
-            let ref_block = Block::references(candidates.clone());
+            let ref_block = Block::references(&candidates, &unread_links, terminal);
             blocks.push(ref_block.clone());
             Self::emit_block(&tx, ref_block);
+        }
+        if terminal.is_some() {
+            if !self.halt(&turn, &answer, &blocks, &tx).await {
+                self.checkpoint(&turn, &answer, &blocks, "done", "").await;
+                Self::emit(&tx, Event::Close(None));
+            }
+            return;
         }
         self.checkpoint(&turn, &answer, &blocks, "read", "").await;
         if self.halt(&turn, &answer, &blocks, &tx).await {
@@ -2270,7 +2308,7 @@ impl Pipeline {
         blocks: &mut Vec<Block>,
         turn: &LiveTurn,
         mind: &mut Mind<'_>,
-    ) -> (Vec<SearchResult>, Vec<String>) {
+    ) -> (Vec<SearchResult>, Vec<String>, SearchOutcome) {
         let cfg = self.cfg.get();
         let per_query = match depth {
             Depth::Fast => cfg.num_web_results,
@@ -2279,6 +2317,7 @@ impl Pipeline {
         }
         .max(1);
         let mut buckets: Vec<Vec<SearchResult>> = Vec::new();
+        let mut outcome = SearchOutcome::Unavailable;
         let mut asked: Vec<String> = Vec::new();
         let history = history_text(&req.message_history);
 
@@ -2322,7 +2361,8 @@ impl Pipeline {
                 }
                 let mut base = self.base_query(req, q);
                 base.num_results = per_query;
-                let res = self.search.run(SearchKind::Web, &mut base).await;
+                let (res, attempt) = self.search.run_tracked(SearchKind::Web, &mut base).await;
+                outcome = outcome.max(attempt);
                 buckets.push(res.results);
                 asked.push(q.clone());
                 let snapshot = merge_buckets(&buckets);
@@ -2336,7 +2376,7 @@ impl Pipeline {
         let mut results = merge_buckets(&buckets);
         let pool = (cfg.rerank_limit + cfg.rerank_limit / 2).max(24);
         results.truncate(pool);
-        (results, asked)
+        (results, asked, outcome)
     }
 
     /// One search query for an attached photo, or nothing when the picture
@@ -2972,23 +3012,6 @@ fn take_queries(raw: &serde_json::Value, limit: usize, already: &[String]) -> Ve
     out
 }
 
-/// Round-robin across queries so a later round is not dropped when the list is capped.
-fn merge_buckets(buckets: &[Vec<SearchResult>]) -> Vec<SearchResult> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out = Vec::new();
-    let max = buckets.iter().map(|b| b.len()).max().unwrap_or(0);
-    for i in 0..max {
-        for bucket in buckets {
-            let Some(r) = bucket.get(i) else { continue };
-            let key = normalize_url(&r.url);
-            if key.is_empty() || seen.insert(key) {
-                out.push(r.clone());
-            }
-        }
-    }
-    out
-}
-
 fn findings_brief(results: &[SearchResult]) -> String {
     if results.is_empty() {
         return "(nothing yet)".into();
@@ -3192,7 +3215,7 @@ fn dedupe(primary: Vec<SearchResult>, secondary: Vec<SearchResult>) -> Vec<Searc
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(primary.len() + secondary.len());
     for r in primary.into_iter().chain(secondary) {
-        let key = normalize_url(&r.url);
+        let key = crate::fetch::page_key(&r.url);
         if key.is_empty() || seen.insert(key) {
             out.push(r);
         }
@@ -3200,16 +3223,23 @@ fn dedupe(primary: Vec<SearchResult>, secondary: Vec<SearchResult>) -> Vec<Searc
     out
 }
 
-fn normalize_url(url: &str) -> String {
-    let mut u = url.trim();
-    if let Some(rest) = u.strip_prefix("https://") {
-        u = rest;
-    } else if let Some(rest) = u.strip_prefix("http://") {
-        u = rest;
+fn has_evidence(hit: &SearchResult) -> bool {
+    !hit.snippet.trim().is_empty()
+        || hit
+            .content
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+}
+
+fn retrieval_terminal(outcome: SearchOutcome, attempted_reads: bool) -> &'static str {
+    if attempted_reads {
+        return "unreadable";
     }
-    u = u.split('#').next().unwrap_or(u);
-    u = u.split('?').next().unwrap_or(u);
-    u.trim_end_matches('/').to_lowercase()
+    match outcome {
+        SearchOutcome::Unavailable => "unavailable",
+        SearchOutcome::Failed => "failed",
+        SearchOutcome::Completed => "empty",
+    }
 }
 
 /// The numbered reference block the answer prompt cites against.
@@ -3235,6 +3265,17 @@ fn build_references(results: &[SearchResult]) -> String {
             };
             let room = TOTAL_CAP.saturating_sub(used).max(400);
             let cap = if has_page { PAGE_CAP } else { SNIP_CAP };
+            // Page readers can return player controls as well as a description.
+            // Keep the discovery snippet and make the evidence boundary explicit.
+            let metadata;
+            let body = if matches!(r.channel.as_deref(), Some("youtube" | "bilibili")) {
+                let description = if has_page { r.snippet.as_str() } else { "" };
+                metadata =
+                    format!("Video page metadata only (no playback).\n{description}\n{body}");
+                metadata.as_str()
+            } else {
+                body
+            };
             let body: String = body.chars().take(cap.min(room)).collect();
             used += body.chars().count();
             format!(
@@ -3320,6 +3361,40 @@ mod tests {
             url: url.into(),
             ..SearchResult::default()
         }
+    }
+
+    #[test]
+    fn canonical_discovery_is_shared_but_distinct_video_ids_survive_reranking() {
+        let mut first = hit("https://www.youtube.com/watch?v=5C_HPTJg5ek&utm_source=search");
+        first.provider = Some("agent-reach".into());
+        first.channel = Some("youtube".into());
+        first.snippet = "Public description".into();
+        let mut duplicate = hit("http://WWW.YOUTUBE.COM/watch/?v=5C_HPTJg5ek#top");
+        duplicate.provider = Some("searxng".into());
+        let mut second = hit("https://www.youtube.com/watch?v=ngTZN09poqk");
+        second.snippet = "Another video".into();
+        let candidates = merge_buckets(&[vec![first], vec![duplicate.clone(), second]]);
+        let candidates = dedupe(candidates, vec![duplicate]);
+        assert_eq!(candidates.len(), 2);
+        let ranked = pick_indices(&candidates, &[json!(2), json!(1)]);
+        assert!(build_references(&ranked).contains("metadata only (no playback)"));
+        assert!(
+            build_references(&ranked).contains("[2] https://www.youtube.com/watch?v=5C_HPTJg5ek")
+        );
+        let blocks = [
+            Block::sources(candidates, "search"),
+            Block::references(&ranked, &[], None),
+        ];
+        let stored: Vec<Block> =
+            serde_json::from_slice(&serde_json::to_vec(&blocks).unwrap()).unwrap();
+        let data = stored[1].data.as_ref().unwrap();
+        assert_eq!(data["web"][1]["provider"], "agent-reach");
+        assert_eq!(data["web"][1]["channel"], "youtube");
+        assert_eq!(
+            data["web"][1]["url"],
+            stored[0].data.as_ref().unwrap()["web"][0]["url"]
+        );
+        assert!(!has_evidence(&hit("https://example.org/no-body")));
     }
 
     #[test]

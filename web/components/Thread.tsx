@@ -19,7 +19,7 @@ import { flash, hover } from "@/lib/lit";
 import { getPref, useMedia, usePref } from "@/lib/prefs";
 import { adoptHistory, getRun, startRun, stopRun, subscribeRun } from "@/lib/runs";
 import { kindOf } from "@/lib/sources";
-import { Turn, fromMessages, hasReferences, isStreaming, previewSourcesOf, sourcesOf } from "@/lib/turn";
+import { Turn, fromMessages, hasReferences, isStreaming, previewSourcesOf, sourcesOf, uncitedLinks } from "@/lib/turn";
 
 /** A run still in this tab can be ahead of the last row written to SQLite. */
 function keepLocal(local: Turn[], server: Turn[]) {
@@ -391,9 +391,9 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
     const box = railScroller.current;
     const card = box?.querySelector<HTMLElement>(`[data-source="${turnKey}:${n}"]`);
     if (!box || !card) return;
-    // the sheet at half height shows only the top of its list
-    const rect = box.getBoundingClientRect();
-    const visible = Math.max(80, Math.min(rect.bottom, window.innerHeight) - rect.top);
+    // The half sheet pads its off-screen area. Use its layout height, not the
+    // animated screen position, which can still be below the fold on first open.
+    const visible = Math.max(80, box.clientHeight - parseFloat(getComputedStyle(box).paddingBottom));
     const top = card.offsetTop - visible / 2 + card.offsetHeight / 2;
     box.scrollTo({ top: Math.max(0, Math.min(top, box.scrollHeight - box.clientHeight)), behavior: "smooth" });
   }, []);
@@ -474,6 +474,7 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
   const asked = useMemo(() => new Set(questions.split("\n").map(sameQuestionKey)), [questions]);
   const current = turns[Math.min(active, turns.length - 1)];
   const previewCount = current ? previewSourcesOf(current.blocks).length : 0;
+  const linkCount = current ? uncitedLinks(current.blocks).length : 0;
   const retrieving = !!current && isStreaming(current.phase) && !hasReferences(current.blocks);
   const showRail = !narrow && railOpen && !!current;
 
@@ -561,7 +562,7 @@ export default function Thread({ chatId, seed }: { chatId: string; seed: string 
             pill={
               narrow && current && sheet === "closed" ? (
                 <button type="button" className="sources-pill" onClick={() => setSheet("half")}>
-                  Sources <b>{retrieving && previewCount === 0 ? "…" : previewCount}</b>
+                  {linkCount && !previewCount ? <>Uncited links <b>{linkCount}</b></> : <>Sources <b>{retrieving && previewCount === 0 ? "…" : previewCount}</b></>}
                   <ChevronUpIcon />
                 </button>
               ) : null

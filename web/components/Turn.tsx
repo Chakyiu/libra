@@ -1,6 +1,7 @@
 "use client";
 
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import Answer from "@/components/Answer";
 import { SentImages } from "@/components/ImageStrip";
 import { MediaStrip, Widget } from "@/components/Widgets";
@@ -10,7 +11,7 @@ import { postJson } from "@/lib/api";
 import { copyText, download } from "@/lib/clipboard";
 import { answerMarkdown } from "@/lib/cite";
 import { modelLabel, plural, sameQuestionKey, seconds, slug, stamp, toDate } from "@/lib/format";
-import { Turn, hasReferences, isStreaming, mediaOf, memoriesOf, relatedOf, researchOf, sourcesOf, statsOf, widgetsOf } from "@/lib/turn";
+import { Turn, hasReferences, isStreaming, mediaOf, memoriesOf, relatedOf, researchOf, retrievalTerminal, sourcesOf, statsOf, widgetsOf } from "@/lib/turn";
 
 function Thinking({ text, live }: { text: string; live: boolean }) {
   const box = useRef<HTMLPreElement>(null);
@@ -197,6 +198,7 @@ type TurnProps = {
 
 function TurnView({ turn, chatId, index, last, busy, fileNames, fileRefs, asked, minHeight, register, onCite, onHover, onFollowUp, onStop, onRetry }: TurnProps) {
   const sources = useMemo(() => sourcesOf(turn.blocks), [turn.blocks]);
+  const terminal = retrievalTerminal(turn.blocks);
   const streaming = isStreaming(turn.phase);
   const stats = statsOf(turn);
   const related = relatedOf(turn.blocks).filter((q) => !asked.has(sameQuestionKey(q)));
@@ -280,7 +282,7 @@ function TurnView({ turn, chatId, index, last, busy, fileNames, fileRefs, asked,
           </div>
         </div>
 
-        {streaming && <Stages turn={turn} count={sources.length} onStop={onStop} />}
+        {streaming && !terminal && <Stages turn={turn} count={sources.length} onStop={onStop} />}
         {streaming && research.queries.length > 0 && (
           <div className="research">
             <p className="kicker">
@@ -303,10 +305,20 @@ function TurnView({ turn, chatId, index, last, busy, fileNames, fileRefs, asked,
         {videos.length > 0 && <MediaStrip items={videos} kind="videos" />}
 
         {turn.answer && (
-          <Answer text={turn.answer} writing={turn.phase === "write"} turnKey={turn.key} count={sources.length} memoryCount={memories.length} onCite={cite} onHover={hoverCite} />
+          <Answer text={turn.answer} writing={turn.phase === "write"} turnKey={turn.key} count={sources.length} sources={sources} memoryCount={memories.length} onCite={cite} onHover={hoverCite} />
         )}
 
-        {turn.phase === "error" && (
+        {terminal ? (
+          <div className="callout" role="status">
+            {terminal.message}
+            {terminal.retry && (
+              <div><button type="button" className="btn" onClick={() => onRetry(index)} disabled={busy}>Try again</button></div>
+            )}
+            {terminal.settings && (
+              <div><Link className="btn" href="/settings/?tab=search">Open search settings</Link></div>
+            )}
+          </div>
+        ) : turn.phase === "error" && (
           <div className="callout callout--error" role="alert">
             <b>This answer didn’t finish.</b> {turn.error}
             {last && (
@@ -318,7 +330,7 @@ function TurnView({ turn, chatId, index, last, busy, fileNames, fileRefs, asked,
             )}
           </div>
         )}
-        {turn.phase === "done" && !turn.answer && !widgets.length && <p className="callout">No answer came back for this question.</p>}
+        {!terminal && turn.phase === "done" && !turn.answer && !widgets.length && <p className="callout">No answer came back for this question.</p>}
 
         {!streaming && turn.answer && <Actions turn={turn} sources={sources} chatId={chatId} />}
       </div>

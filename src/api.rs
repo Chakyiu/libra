@@ -48,6 +48,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/files/{id}/content", get(file_content))
         .route("/files/{id}", axum::routing::delete(delete_file))
         .route("/search", get(search))
+        .route("/search/agent-reach", get(agent_reach_status))
         .route("/suggestions", get(suggestions))
         .route("/discover", get(discover))
         .route("/generate/image", post(generate_image))
@@ -677,6 +678,12 @@ struct SearchParams {
     freshness: Option<String>,
     #[serde(default)]
     page: Option<usize>,
+}
+
+async fn agent_reach_status(State(app): State<Arc<App>>) -> Json<Value> {
+    let cfg = app.settings.get();
+    let status = crate::search::agent_reach::availability(&cfg.agent_reach_bin).await;
+    Json(json!({ "status": status }))
 }
 
 async fn search(
@@ -1501,8 +1508,7 @@ mod tests {
             .collect()
     }
 
-    #[tokio::test]
-    async fn web_search_streams_source_snapshots_before_references() {
+    async fn search_test_app() -> Arc<App> {
         let (app, model) = local_model_app().await;
         let search = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let search_addr = search.local_addr().unwrap();
@@ -1514,13 +1520,22 @@ mod tests {
                 {"title": "Delta", "url": "https://example.com/d", "content": "delta"}
             ]
         });
-        let search_app = Router::new().route(
-            "/search",
-            get(move || {
-                let hits = hits.clone();
-                async move { Json(hits) }
-            }),
-        );
+        let search_app = Router::new()
+            .route(
+                "/empty/search",
+                get(|| async { Json(json!({"results":[]})) }),
+            )
+            .route(
+                "/fail/search",
+                get(|| async { (StatusCode::BAD_GATEWAY, "private diagnostic") }),
+            )
+            .route(
+                "/search",
+                get(move || {
+                    let hits = hits.clone();
+                    async move { Json(hits) }
+                }),
+            );
         tokio::spawn(async move { axum::serve(search, search_app).await.unwrap() });
 
         let chat = |Json(req): Json<Value>| async move {
@@ -1576,7 +1591,9 @@ mod tests {
 
         let mut cfg = (*app.settings.get()).clone();
         cfg.searxng_url = format!("http://{search_addr}");
-        cfg.search_order_web = vec!["searxng".into()];
+        cfg.agent_reach_bin = "/nonexistent/libra-test-agent-reach".into();
+        cfg.enabled_providers = vec!["agent-reach".into(), "searxng".into()];
+        cfg.search_order_web = cfg.enabled_providers.clone();
         cfg.search_order_news = vec!["searxng".into()];
         cfg.enable_fresh_search = false;
         cfg.enable_image_search = false;
@@ -1585,6 +1602,98 @@ mod tests {
         cfg.memory_enabled = false;
         cfg.search_cache_ttl_secs = 0;
         app.settings.set(cfg);
+        app
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_reach_timeout_hands_the_same_search_to_the_next_provider() {
+        use std::os::unix::fs::PermissionsExt;
+        let app = search_test_app().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("agent-reach");
+        std::fs::write(&cli, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cfg = (*app.settings.get()).clone();
+        cfg.agent_reach_bin = cli.to_string_lossy().into();
+        cfg.request_timeout_secs = 1;
+        app.settings.set(cfg);
+        let mut query = SearchQuery {
+            query: "public pages".into(),
+            num_results: 4,
+            ..Default::default()
+        };
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            app.search.run(SearchKind::Web, &mut query),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.provider, "searxng");
+        assert_eq!(response.results.len(), 4);
+        assert!(response.results.iter().all(|r| r.channel.is_none()));
+    }
+
+    #[tokio::test]
+    async fn retrieval_terminal_is_streamed_once_and_restored_without_fake_references() {
+        let app = search_test_app().await;
+        let base = app.settings.get();
+        for (state, path, query) in [
+            ("empty", "/empty", "No matches"),
+            ("failed", "/fail", "Server down"),
+            ("unavailable", "", "No eligible providers"),
+            (
+                "unreadable",
+                "/empty",
+                "Read https://libra-test.invalid/missing",
+            ),
+        ] {
+            let mut cfg = (*base).clone();
+            if state == "unavailable" {
+                cfg.enabled_providers = vec!["agent-reach".into()];
+            }
+            cfg.read_pages = state == "unreadable";
+            cfg.searxng_url.push_str(path);
+            app.settings.set(cfg);
+            let req = HttpRequest::builder()
+                .method("POST")
+                .uri("/api/ask")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"id":state,"query":query,"depth":"fast","use_memory":false}).to_string(),
+                ))
+                .unwrap();
+            let res = router(app.clone()).oneshot(req).await.unwrap();
+            let body = axum::body::to_bytes(res.into_body(), 256 * 1024)
+                .await
+                .unwrap();
+            let stream = std::str::from_utf8(&body).unwrap();
+            assert!(!stream.contains("private diagnostic") && !stream.contains("nonexistent"));
+            let blocks = sse_blocks(stream);
+            let refs: Vec<_> = blocks
+                .iter()
+                .filter(|b| b["type"] == "references")
+                .collect();
+            assert_eq!(refs.len(), 1);
+            assert_eq!(refs[0]["data"]["terminal"], state);
+            assert_eq!(refs[0]["data"]["web"], json!([]));
+            if state == "unreadable" {
+                assert_eq!(
+                    refs[0]["data"]["links"][0]["url"],
+                    "https://libra-test.invalid/missing"
+                );
+            }
+            let stored = app.db.get_messages(state).await.unwrap();
+            let reply = stored.iter().find(|m| m.role == "assistant").unwrap();
+            assert_eq!(reply.status, "done");
+            assert!(reply.content.is_empty());
+            assert_eq!(&reply.blocks.last().unwrap().to_value(), refs[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn web_search_streams_source_snapshots_before_references() {
+        let app = search_test_app().await;
 
         let req = HttpRequest::builder()
             .method("POST")
@@ -1635,6 +1744,9 @@ mod tests {
         assert_eq!(ranked, vec!["Gamma", "Alpha", "Beta"]);
         let refs = source_titles(&blocks[refs_at]);
         assert_eq!(refs, ranked);
+        assert_eq!(blocks[refs_at]["data"]["web"][1]["provider"], "searxng");
+        assert!(blocks[refs_at]["data"]["web"][1]["channel"].is_null());
+        assert!(!stream.contains("nonexistent"));
 
         let stored = app.db.get_messages("search-live").await.unwrap();
         let assistant = stored.iter().find(|m| m.role == "assistant").unwrap();
